@@ -65,6 +65,13 @@ class SalesEngine {
                     sprintf( __( 'Item #%d has a missing or negative unit price.', 'wc-pos-pro' ), $idx + 1 )
                 );
             }
+            $line_discount = floatval( $item_data['discountTotal'] ?? 0 );
+            if ( $line_discount < 0 || $line_discount > ( $unit_price * $qty ) + 0.005 ) {
+                return new \WP_Error(
+                    'invalid_discount',
+                    sprintf( __( 'Item #%d has a discount that is negative or larger than the line total.', 'wc-pos-pro' ), $idx + 1 )
+                );
+            }
             if ( empty( $item_data['productId'] ) || intval( $item_data['productId'] ) <= 0 ) {
                 return new \WP_Error(
                     'invalid_product',
@@ -95,6 +102,7 @@ class SalesEngine {
         // every line item, and rejects the whole order up front if any item
         // fails, with no order created and no stock touched.
         $stock_check_errors = array();
+        $has_price_override = false;
         foreach ( $payload['items'] as $item_data ) {
             $product_id   = intval( $item_data['productId'] );
             $variation_id = intval( $item_data['variationId'] ?? 0 );
@@ -108,6 +116,14 @@ class SalesEngine {
                     $target_id
                 );
                 continue;
+            }
+
+            // Security fix: unitPrice comes from the browser. Any difference
+            // from the catalog price is a price override and is held to the
+            // same authorization bar as a discount (checked below) — otherwise
+            // a cashier could send unitPrice: 0 and bypass the discount gate.
+            if ( abs( floatval( $item_data['unitPrice'] ) - self::get_catalog_unit_price( $product ) ) > 0.005 ) {
+                $has_price_override = true;
             }
 
             // Explicit stock_status check — catches items manually marked
@@ -216,7 +232,7 @@ class SalesEngine {
         // the currently logged-in account — it does not establish a
         // separate manager identity — so the real authorization boundary
         // has to be this capability check, not the PIN alone.
-        $discount_check = self::check_discount_authorization( $payload['items'], $manual_value > 0 );
+        $discount_check = self::check_discount_authorization( $payload['items'], $manual_value > 0 || $has_price_override );
         if ( is_wp_error( $discount_check ) ) {
             return $discount_check;
         }
@@ -264,8 +280,15 @@ class SalesEngine {
             }
         }
 
-        // --- Add line items and reduce stock atomically ---
-        $stock_errors = array();
+        // Security fix: the cashier recorded on the order, the inventory log
+        // and the reports is always the logged-in account — never the
+        // cashierId/cashierName sent by the browser, which could be forged.
+        $cashier      = wp_get_current_user();
+        $cashier_id   = (int) $cashier->ID;
+        $cashier_name = $cashier->display_name ?: $cashier->user_login;
+
+        // --- Add line items, then reduce stock for all of them atomically ---
+        $stock_lines = array();
 
         foreach ( $payload['items'] as $item_data ) {
             $product_id   = intval( $item_data['productId'] );
@@ -285,40 +308,39 @@ class SalesEngine {
                 );
             }
 
+            // Subtotal uses the catalog price, so an authorized price
+            // markdown shows up as a discount on the line (subtotal - total)
+            // in WooCommerce and in reports, not as a silently lower price.
+            $catalog_price = self::get_catalog_unit_price( $product );
             $order->add_product( $product, $quantity, array(
-                'subtotal' => $unit_price * $quantity,
-                'total'    => ( $unit_price * $quantity ) - $discount,
+                'subtotal' => max( $catalog_price, $unit_price ) * $quantity,
+                'total'    => max( 0, ( $unit_price * $quantity ) - $discount ),
             ) );
 
-            // Attempt atomic stock deduction.
-            $stock_result = Inventory::reduce_stock_atomic(
-                $target_id,
-                $quantity,
-                sanitize_text_field( $payload['id'] ?? ( 'ORD-' . $order->get_id() ) ),
-                intval( $payload['cashierId'] ?? 0 ),
-                sanitize_text_field( $payload['cashierName'] ?? 'POS' ),
-                sanitize_text_field( $payload['registerId'] ?? 'REG-MAIN' ),
-                'POS Sale',
-                $branch_id
-            );
-
-            if ( is_wp_error( $stock_result ) ) {
-                $stock_errors[] = $stock_result->get_error_message();
-            }
+            $stock_lines[] = array( 'product_id' => $target_id, 'quantity' => $quantity );
         }
 
-        // If any stock deduction failed, cancel the order and surface the error.
-        // This prevents a "sold but not deducted" scenario.
-        if ( ! empty( $stock_errors ) ) {
+        // Bug fix: stock for ALL lines is now deducted in one transaction.
+        // Previously each line committed separately, so if line 3 failed,
+        // lines 1–2 stayed deducted for an order that was then cancelled —
+        // stock silently lost. Now a failure deducts nothing at all.
+        $stock_result = Inventory::reduce_stock_batch(
+            $stock_lines,
+            sanitize_text_field( $payload['id'] ?? ( 'ORD-' . $order->get_id() ) ),
+            $cashier_id,
+            $cashier_name,
+            $register_id,
+            'POS Sale',
+            $branch_id
+        );
+
+        if ( is_wp_error( $stock_result ) ) {
             $order->update_status(
                 'cancelled',
-                __( 'POS: stock deduction failed — order auto-cancelled.', 'wc-pos-pro' )
+                __( 'POS: stock deduction failed — order auto-cancelled. No stock was deducted.', 'wc-pos-pro' )
             );
             $order->save();
-            return new \WP_Error(
-                'stock_deduction_failed',
-                implode( ' | ', $stock_errors )
-            );
+            return new \WP_Error( 'stock_deduction_failed', $stock_result->get_error_message() );
         }
 
         // Bug fix: WooCommerce's own core stock-reduction hook
@@ -335,11 +357,13 @@ class SalesEngine {
 
         // --- Attach POS metadata ---
         $order->update_meta_data( '_wc_pos_order_id',       sanitize_text_field( $payload['id'] ?? '' ) );
-        $order->update_meta_data( '_wc_pos_register_id',    sanitize_text_field( $payload['registerId'] ?? '' ) );
+        $payments = self::sanitize_payments( $payload['payments'] ?? array() );
+
+        $order->update_meta_data( '_wc_pos_register_id',    $register_id );
         $order->update_meta_data( '_wc_pos_branch_id',      $branch_id );
-        $order->update_meta_data( '_wc_pos_cashier_id',     intval( $payload['cashierId'] ?? 0 ) );
-        $order->update_meta_data( '_wc_pos_cashier_name',   sanitize_text_field( $payload['cashierName'] ?? '' ) );
-        $order->update_meta_data( '_wc_pos_payments',       $payload['payments'] ?? array() );
+        $order->update_meta_data( '_wc_pos_cashier_id',     $cashier_id );
+        $order->update_meta_data( '_wc_pos_cashier_name',   $cashier_name );
+        $order->update_meta_data( '_wc_pos_payments',       $payments );
         $order->update_meta_data( '_wc_pos_idempotency_key', $idempotency_key );
 
         // Delivery feature: the terminal UI (Pickup/Delivery toggle +
@@ -400,7 +424,7 @@ class SalesEngine {
         // WooCommerce didn't recognize the fixed slug used here, most order
         // views displayed it simply as "Other" with no indication of the
         // real method used. Now derived from the actual payments array.
-        $payment_info = self::derive_payment_method_info( $payload['payments'] ?? array() );
+        $payment_info = self::derive_payment_method_info( $payments );
         $order->set_payment_method( $payment_info['slug'] );
         $order->set_payment_method_title( $payment_info['title'] );
 
@@ -461,6 +485,28 @@ class SalesEngine {
 
         $order->calculate_totals();
 
+        // Bug fix: the terminal charges tax using the POS tax rates (POS >
+        // Tax), but the order total was computed by WooCommerce's own tax
+        // settings, so the recorded order total could differ from what was
+        // collected. Apply the same POS rate on the server; when no POS rate
+        // is configured, WooCommerce's calculation above stands (the terminal
+        // falls back to the WooCommerce rate in that case too).
+        $tax_amount = self::apply_pos_tax( $order );
+        $order->update_meta_data( '_wc_pos_tax_amount', $tax_amount );
+
+        // Flag (don't reject — the money is already collected) any gap
+        // between what the terminal says it took and the recorded total.
+        $collected = array_sum( wp_list_pluck( $payments, 'amount' ) );
+        if ( ! empty( $payments ) && abs( $collected - (float) $order->get_total() ) > 0.01 ) {
+            $order->update_meta_data( '_wc_pos_payment_mismatch', round( $collected - (float) $order->get_total(), 2 ) );
+            $order->add_order_note( sprintf(
+                /* translators: 1: amount collected, 2: order total */
+                __( 'POS: payments recorded at the terminal (%1$s) do not match the order total (%2$s). Please check.', 'wc-pos-pro' ),
+                wc_price( $collected ),
+                wc_price( $order->get_total() )
+            ) );
+        }
+
         // Mark completed only after stock is confirmed deducted.
         // Move to "processing" (not "completed") once stock is confirmed
         // deducted. Completing automatically skipped the normal fulfillment/
@@ -471,6 +517,139 @@ class SalesEngine {
         do_action( 'wc_pos_order_created', $order->get_id(), $payload );
 
         return $order;
+    }
+
+    /**
+     * The catalog unit price for a product or variation, resolved the same
+     * way the terminal's product list does (REST_Server::get_products()):
+     * the active price, falling back to the regular price.
+     */
+    private static function get_catalog_unit_price( $product ) {
+        $price = (float) $product->get_price();
+        if ( ! $price ) {
+            $price = (float) $product->get_regular_price();
+        }
+        return $price;
+    }
+
+    /**
+     * Keep only well-formed payment rows: a known method and a non-negative
+     * amount. Anything else the browser sent is dropped.
+     */
+    private static function sanitize_payments( $payments ) {
+        $clean = array();
+        if ( ! is_array( $payments ) ) {
+            return $clean;
+        }
+        foreach ( $payments as $payment ) {
+            $method = is_array( $payment ) ? sanitize_key( $payment['method'] ?? '' ) : '';
+            $amount = is_array( $payment ) ? floatval( $payment['amount'] ?? 0 ) : 0;
+            if ( in_array( $method, array( 'cash', 'card', 'transfer' ), true ) && $amount >= 0 ) {
+                $clean[] = array( 'method' => $method, 'amount' => round( $amount, 2 ) );
+            }
+        }
+        return $clean;
+    }
+
+    /**
+     * The POS tax configuration the terminal uses: the first active POS tax
+     * rate (same ordering as GET /tax-rates) plus the store-wide
+     * "prices include tax" setting. Null when no POS rate is configured.
+     */
+    private static function get_pos_tax_config() {
+        global $wpdb;
+        $table = $wpdb->prefix . 'wc_pos_tax_rates';
+        $row   = $wpdb->get_row( "SELECT name, rate FROM {$table} WHERE is_active = 1 ORDER BY priority ASC, id ASC LIMIT 1" );
+
+        if ( ! $row ) {
+            return null;
+        }
+
+        return array(
+            'name'      => $row->name,
+            'rate'      => (float) $row->rate,
+            'inclusive' => (bool) get_option( 'wc_pos_tax_inclusive_prices', false ),
+        );
+    }
+
+    /**
+     * Replace WooCommerce's computed tax with the POS tax rate, using the
+     * same formula as the terminal: the taxable base is the line totals
+     * (after item and coupon discounts) minus any manual order discount;
+     * the delivery fee is not taxed. Must run after calculate_totals().
+     *
+     * @return float The tax amount on the order (included in the price when
+     *               prices are tax-inclusive, added on top otherwise).
+     */
+    private static function apply_pos_tax( $order ) {
+        $config = self::get_pos_tax_config();
+        if ( null === $config ) {
+            return (float) $order->get_total_tax();
+        }
+
+        // Clear any tax WooCommerce calculated, so it's never charged twice.
+        $order->remove_order_items( 'tax' );
+        foreach ( $order->get_items( array( 'line_item', 'fee' ) ) as $item ) {
+            $item->set_taxes( false );
+        }
+
+        $decimals    = wc_get_price_decimals();
+        $items_total = 0.0;
+        foreach ( $order->get_items() as $item ) {
+            $items_total += (float) $item->get_total();
+        }
+        $fees_total     = 0.0;
+        $order_discount = 0.0;
+        foreach ( $order->get_items( 'fee' ) as $fee ) {
+            $fee_total   = (float) $fee->get_total();
+            $fees_total += $fee_total;
+            if ( $fee_total < 0 ) {
+                $order_discount += $fee_total;
+            }
+        }
+
+        $taxable = max( 0, $items_total + $order_discount );
+        $rate    = $config['rate'] / 100;
+        $tax     = $config['inclusive'] ? $taxable - ( $taxable / ( 1 + $rate ) ) : $taxable * $rate;
+        $tax     = round( max( 0, $tax ), $decimals );
+
+        $order->set_discount_tax( 0 );
+        $order->set_shipping_tax( 0 );
+
+        if ( $config['inclusive'] ) {
+            // Tax is already inside the line prices — record it, don't add it.
+            $order->set_cart_tax( 0 );
+            $order->update_meta_data( '_wc_pos_tax_inclusive', 1 );
+            if ( $tax > 0 ) {
+                $order->add_order_note( sprintf(
+                    /* translators: 1: tax name, 2: rate, 3: amount */
+                    __( 'POS: prices include %1$s (%2$s%%): %3$s', 'wc-pos-pro' ),
+                    $config['name'],
+                    $config['rate'],
+                    wc_price( $tax )
+                ) );
+            }
+            $order->set_total( round( $items_total + $fees_total, $decimals ) );
+            return $tax;
+        }
+
+        if ( $tax > 0 ) {
+            $tax_item = new \WC_Order_Item_Tax();
+            $tax_item->set_rate_id( 0 );
+            $tax_item->set_rate_code( sanitize_title( $config['name'] ) );
+            $tax_item->set_label( $config['name'] );
+            $tax_item->set_compound( false );
+            $tax_item->set_tax_total( $tax );
+            $tax_item->set_shipping_tax_total( 0 );
+            if ( method_exists( $tax_item, 'set_rate_percent' ) ) {
+                $tax_item->set_rate_percent( $config['rate'] );
+            }
+            $order->add_item( $tax_item );
+        }
+
+        $order->set_cart_tax( $tax );
+        $order->set_total( round( $items_total + $fees_total + $tax, $decimals ) );
+        return $tax;
     }
 
     /**
@@ -608,7 +787,7 @@ class SalesEngine {
         if ( ! current_user_can( 'override_wc_pos_prices' ) && ! current_user_can( 'manage_woocommerce' ) ) {
             return new \WP_Error(
                 'discount_not_authorized',
-                __( 'This account is not authorized to apply discounts. Ask a manager to log in or grant the override_wc_pos_prices capability.', 'wc-pos-pro' )
+                __( 'This account is not authorized to apply discounts or change prices. Ask a manager to log in or grant the override_wc_pos_prices capability. If a product price was just changed, refresh the product list.', 'wc-pos-pro' )
             );
         }
 

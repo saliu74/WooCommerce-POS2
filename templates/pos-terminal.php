@@ -2572,11 +2572,20 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 const data = await res.json();
 
                 if (data.success) {
-                    // Build and print receipt
+                    // Print the receipt from the totals the server actually
+                    // recorded, falling back to the local estimate only if an
+                    // older server didn't return them.
+                    const serverTax   = (typeof data.tax === 'number') ? data.tax : tax;
+                    const serverTotal = (typeof data.grandTotal === 'number') ? data.grandTotal : grandTotal;
+                    if (Math.abs(serverTotal - grandTotal) > 0.01) {
+                        alert('Note: the recorded order total is ' + currencySymbol + serverTotal.toFixed(2) +
+                              ', but the terminal showed ' + currencySymbol + grandTotal.toFixed(2) +
+                              '. Please check the amount collected. The order has been flagged for review.');
+                    }
                     buildReceipt({
                         orderId:       data.orderId,
                         items:         payload.items.map((it, idx) => ({ ...it, name: cart[idx].name, sku: cart[idx].sku || '' })),
-                        subtotal, totalDiscount, tax, grandTotal, payments, changeDue, cashierName,
+                        subtotal, totalDiscount, tax: serverTax, grandTotal: serverTotal, payments, changeDue, cashierName,
                     });
                     window.print();
                     // Re-hide receipt element after printing

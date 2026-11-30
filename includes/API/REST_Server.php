@@ -733,10 +733,16 @@ class REST_Server {
             ), 400 );
         }
 
+        // Return the server-calculated totals so the terminal prints the
+        // receipt from what was actually recorded, not its own estimate.
+        $tax_meta = $order_or_error->get_meta( '_wc_pos_tax_amount' );
+
         return rest_ensure_response( array(
-            'success' => true,
-            'orderId' => $order_or_error->get_id(),
-            'status'  => $order_or_error->get_status(),
+            'success'    => true,
+            'orderId'    => $order_or_error->get_id(),
+            'status'     => $order_or_error->get_status(),
+            'tax'        => '' !== $tax_meta ? (float) $tax_meta : (float) $order_or_error->get_total_tax(),
+            'grandTotal' => (float) $order_or_error->get_total(),
         ) );
     }
 
@@ -795,13 +801,18 @@ class REST_Server {
 
         $total_discount = $item_discount_total + (float) $order->get_total_discount() + $fee_discount_total;
 
+        // Tax-inclusive POS orders don't carry a separate tax line, so the
+        // amount is read from the meta SalesEngine stores on every order.
+        $tax_meta = $order->get_meta( '_wc_pos_tax_amount' );
+        $tax      = '' !== $tax_meta ? (float) $tax_meta : (float) $order->get_total_tax();
+
         return rest_ensure_response( array(
             'success'      => true,
             'orderId'      => $order->get_id(),
             'items'        => $items,
             'subtotal'     => $subtotal,
             'totalDiscount' => $total_discount,
-            'tax'          => (float) $order->get_total_tax(),
+            'tax'          => $tax,
             'grandTotal'   => (float) $order->get_total(),
             'payments'     => $order->get_meta( '_wc_pos_payments' ) ?: array(),
             'changeDue'    => 0, // not stored historically; omitted on reprint
