@@ -541,14 +541,16 @@ class REST_Server {
             'orderby'  => 'display_name',
             'order'    => 'ASC',
             // Only return actual customers/subscribers — never expose admin accounts.
-            'role__in' => array( 'customer', 'subscriber' ),
+            'role__in' => self::CUSTOMER_ROLES,
         );
 
         if ( ! $search ) {
             $users     = get_users( $base_args );
             $formatted = array();
             foreach ( $users as $u ) {
-                $formatted[] = $this->format_customer_row( $u );
+                if ( self::is_customer_account( $u ) ) {
+                    $formatted[] = $this->format_customer_row( $u );
+                }
             }
             return rest_ensure_response( $formatted );
         }
@@ -590,16 +592,27 @@ class REST_Server {
         );
         $meta_query = new \WP_User_Query( $meta_args );
 
-        // Also match directly against display_name in PHP, since WP_User_Query
-        // can't search that column at the SQL level.
-        $display_name_matches = get_users( array_merge( $base_args, array( 'fields' => 'all' ) ) );
-        $display_name_matches = array_filter( $display_name_matches, function ( $u ) use ( $search ) {
-            return false !== stripos( $u->display_name, $search );
-        } );
+        // Bug fix: display-name matching used to filter only the first 30
+        // users (alphabetically) in PHP, so most display-name matches were
+        // missed in any store with more than 30 customers. WP_User_Query
+        // can't search display_name, so the matching IDs are found with a
+        // direct query and then loaded through the same role-limited query.
+        global $wpdb;
+        $display_name_ids = $wpdb->get_col( $wpdb->prepare(
+            "SELECT ID FROM {$wpdb->users} WHERE display_name LIKE %s ORDER BY display_name ASC LIMIT 200",
+            '%' . $wpdb->esc_like( $search ) . '%'
+        ) );
+        $display_name_matches = empty( $display_name_ids )
+            ? array()
+            : get_users( array_merge( $base_args, array( 'include' => array_map( 'absint', $display_name_ids ) ) ) );
 
         $merged = array();
         foreach ( array_merge( $core_query->get_results(), $meta_query->get_results(), $display_name_matches ) as $u ) {
-            $merged[ $u->ID ] = $u;
+            // role__in matches anyone who HAS a customer role; also exclude
+            // accounts that are staff as well (e.g. customer + shop_manager).
+            if ( self::is_customer_account( $u ) ) {
+                $merged[ $u->ID ] = $u;
+            }
         }
 
         // Relevance sort: names that start with the search term first, then
@@ -621,6 +634,23 @@ class REST_Server {
         }
 
         return rest_ensure_response( $formatted );
+    }
+
+    /**
+     * Roles the terminal may search for, create, and attach sales to. Staff
+     * and admin accounts are never exposed to or usable from the terminal.
+     */
+    const CUSTOMER_ROLES = array( 'customer', 'subscriber' );
+
+    /**
+     * True when the user has a customer role and no other role — an account
+     * that is also staff (e.g. customer + shop_manager) doesn't count.
+     *
+     * @param \WP_User $user
+     */
+    public static function is_customer_account( $user ) {
+        $roles = (array) $user->roles;
+        return ! empty( $roles ) && empty( array_diff( $roles, self::CUSTOMER_ROLES ) );
     }
 
     /**
@@ -650,19 +680,28 @@ class REST_Server {
         }
 
         if ( empty( $email ) ) {
-            $email = 'customer_' . time() . '@pos.local';
+            // Bug fix: 'customer_' . time() collided for two walk-ins created
+            // in the same second, silently merging them into one account.
+            $email = 'customer_' . time() . '_' . strtolower( wp_generate_password( 8, false, false ) ) . '@pos.local';
         }
 
         if ( email_exists( $email ) ) {
             $user = get_user_by( 'email', $email );
+
+            // Security fix: this used to hand back ANY account with that
+            // email — including administrators and staff — so a cashier could
+            // look up which emails have accounts and attach sales to a staff
+            // account. Only customer accounts are returned now.
+            if ( ! $user || ! self::is_customer_account( $user ) ) {
+                return new \WP_REST_Response( array(
+                    'success' => false,
+                    'message' => __( 'That email address is already used by an account that is not a customer account. Use a different email.', 'wc-pos-pro' ),
+                ), 409 );
+            }
+
             return rest_ensure_response( array(
                 'success'  => true,
-                'customer' => array(
-                    'id'    => $user->ID,
-                    'name'  => $user->display_name,
-                    'email' => $user->user_email,
-                    'phone' => $phone,
-                ),
+                'customer' => $this->format_customer_row( $user ),
             ) );
         }
 
@@ -1262,21 +1301,23 @@ class REST_Server {
 
     /**
      * Verify a cashier's PIN server-side.
-     * Payload: { "pin": "1234" }
+     * Payload: { "pin": "5678" } — or, before a PIN is set, the account password.
      * Returns: { "success": true } or HTTP 401 / 429.
      *
-     * Security fix: PINs are 4–8 digits, and the fallback "1234" default is
-     * accepted for any user who hasn't set a personal PIN yet — both of which
-     * make this endpoint brute-forceable with unlimited attempts. This adds a
+     * Security fix: PINs are only 4–8 digits, which makes this endpoint
+     * brute-forceable with unlimited attempts. This adds a
      * per-user attempt counter with a temporary lockout once PIN_MAX_ATTEMPTS
      * is exceeded, tracked in user meta so it survives across requests without
      * needing a new table.
      */
     public function verify_pin( $request ) {
-        $params  = $request->get_json_params();
-        $raw_pin = sanitize_text_field( $params['pin'] ?? '' );
+        $params = $request->get_json_params();
+        // Not run through sanitize_text_field(): before a PIN is set this may
+        // be the account password, which can legitimately contain characters
+        // that sanitizing would alter. It is only ever compared, never stored.
+        $raw_pin = is_string( $params['pin'] ?? null ) ? $params['pin'] : '';
 
-        if ( empty( $raw_pin ) ) {
+        if ( '' === $raw_pin ) {
             return new \WP_REST_Response( array( 'success' => false, 'message' => 'PIN is required.' ), 400 );
         }
 
@@ -1293,14 +1334,17 @@ class REST_Server {
 
         $stored_pin = get_user_meta( $user_id, '_wc_pos_pin_hash', true );
 
-        // If no PIN has been set yet, accept the default "1234" and prompt setup.
+        // Security fix: with no PIN set, the shared default "1234" used to
+        // unlock ANY account, so anyone at the terminal could unlock (and
+        // set the PIN for) a user who hadn't set one yet. First-time unlock
+        // now requires that user's own WordPress account password instead.
         if ( empty( $stored_pin ) ) {
-            if ( '1234' === $raw_pin ) {
+            if ( $this->check_account_password( $user_id, $raw_pin ) ) {
                 $this->reset_pin_attempts( $user_id );
                 return rest_ensure_response( array(
-                    'success'     => true,
+                    'success'       => true,
                     'requiresSetup' => true,
-                    'message'     => __( 'Default PIN accepted. Please set a personal PIN.', 'wc-pos-pro' ),
+                    'message'       => __( 'Password accepted. Please set a personal PIN.', 'wc-pos-pro' ),
                 ) );
             }
             $this->record_failed_pin_attempt( $user_id );
@@ -1314,6 +1358,18 @@ class REST_Server {
 
         $this->record_failed_pin_attempt( $user_id );
         return new \WP_REST_Response( array( 'success' => false, 'message' => __( 'Incorrect PIN.', 'wc-pos-pro' ) ), 401 );
+    }
+
+    /**
+     * Check a value against the user's own WordPress account password.
+     * Used only before the user has set a PIN.
+     */
+    private function check_account_password( $user_id, $password ) {
+        $user = get_userdata( $user_id );
+        if ( ! $user || '' === $password ) {
+            return false;
+        }
+        return wp_check_password( $password, $user->user_pass, $user->ID );
     }
 
     /**
@@ -1373,7 +1429,8 @@ class REST_Server {
     public function set_pin( $request ) {
         $params      = $request->get_json_params();
         $raw_pin     = sanitize_text_field( $params['pin'] ?? '' );
-        $current_pin = sanitize_text_field( $params['currentPin'] ?? '' );
+        // Raw, like verify_pin(): may be the account password (see below).
+        $current_pin = is_string( $params['currentPin'] ?? null ) ? $params['currentPin'] : '';
 
         if ( ! preg_match( '/^\d{4,8}$/', $raw_pin ) ) {
             return new \WP_REST_Response( array(
@@ -1390,9 +1447,8 @@ class REST_Server {
         // them out of their own account. A voluntary PIN change now
         // requires re-entering the current PIN first (rate-limited the same
         // way as normal PIN verification). The one-time forced setup right
-        // after a successful default-PIN unlock passes '1234' as the
-        // current PIN automatically — see unlockTerminal() — since that
-        // flow already just verified it moments before.
+        // after a first-time unlock passes the account password the user
+        // just entered as the current PIN — see unlockTerminal().
         $lockout_check = $this->check_pin_lockout( $user_id );
         if ( is_wp_error( $lockout_check ) ) {
             return new \WP_REST_Response( array(
@@ -1403,15 +1459,19 @@ class REST_Server {
         }
 
         $stored_pin         = get_user_meta( $user_id, '_wc_pos_pin_hash', true );
+        // With no PIN set yet, the account password stands in for the
+        // "current PIN" (replacing the old shared default of 1234).
         $current_pin_valid  = empty( $stored_pin )
-            ? ( '1234' === $current_pin )
+            ? $this->check_account_password( $user_id, $current_pin )
             : wp_check_password( $current_pin, $stored_pin, $user_id );
 
         if ( ! $current_pin_valid ) {
             $this->record_failed_pin_attempt( $user_id );
             return new \WP_REST_Response( array(
                 'success' => false,
-                'message' => __( 'Current PIN is incorrect.', 'wc-pos-pro' ),
+                'message' => empty( $stored_pin )
+                    ? __( 'You have not set a PIN yet. Enter your account password as the current PIN.', 'wc-pos-pro' )
+                    : __( 'Current PIN is incorrect.', 'wc-pos-pro' ),
             ), 401 );
         }
 

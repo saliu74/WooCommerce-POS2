@@ -2,7 +2,7 @@
 
 A multi-branch, multi-register point-of-sale system built directly on top of WooCommerce. Cashiers ring up in-person sales from a dedicated terminal screen, while every product, stock level, customer, and order stays in perfect sync with your existing WooCommerce store — no separate POS catalog to maintain.
 
-**Current version:** 1.9.1
+**Current version:** 1.9.2
 
 ---
 
@@ -103,7 +103,7 @@ Namespace: `wc-pos/v1`
 | POST/DELETE | `/tax-rates/{id}` | Update / deactivate a tax rate |
 | GET/POST | `/receipt-config` | Receipt template settings |
 | POST | `/pin/verify` | Verify a cashier PIN (rate-limited) |
-| POST | `/pin/set` | Set/change a PIN — requires the current PIN (or `1234` on first-time setup) |
+| POST | `/pin/set` | Set/change a PIN — requires the current PIN (or the user's account password on first-time setup) |
 | GET/POST | `/branches` | List / create branches |
 | POST/DELETE | `/branches/{id}` | Update / delete a branch |
 | GET/POST | `/branches/{id}/stock` | Read / write a branch's per-product stock allocation |

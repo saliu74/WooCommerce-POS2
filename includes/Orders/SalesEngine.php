@@ -341,6 +341,15 @@ class SalesEngine {
         // unaffected either way, since their customer_id is already 0.
         $customer_id = intval( $payload['customerId'] ?? 0 );
         $customer    = $customer_id ? get_user_by( 'id', $customer_id ) : false;
+        // Security fix: the terminal can only search for customer accounts,
+        // so a sale attached to a staff/admin account can only come from a
+        // crafted request. Refuse it rather than silently recording it.
+        if ( $customer && ! \WCPOS\API\REST_Server::is_customer_account( $customer ) ) {
+            return new \WP_Error(
+                'invalid_customer',
+                __( 'The selected customer is not a customer account. Choose a different customer or sell as a walk-in.', 'wc-pos-pro' )
+            );
+        }
         if ( $customer_id && ! $customer ) {
             // Stale/invalid reference (e.g. the customer account was
             // deleted after being selected) — fall back to guest rather

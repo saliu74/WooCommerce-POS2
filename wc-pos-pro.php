@@ -3,7 +3,7 @@
  * Plugin Name: WooCommerce POS Pro (Enterprise Edition)
  * Plugin URI: https://github.com/saliu75/WooCommerce-pos-pro/
  * Description: Enterprise-grade, atomic inventory protected Point of Sale system built specifically for WooCommerce.
- * Version: 1.9.1
+ * Version: 1.9.2
  * Author: Muideen Saliu
  * Author URI: https://github.com/saliu74
  * License: GPL-2.0+
@@ -19,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit; // Exit if accessed directly.
 }
 
-define( 'WC_POS_VERSION', '1.9.1' );
+define( 'WC_POS_VERSION', '1.9.2' );
 define( 'WC_POS_FILE', __FILE__ );
 define( 'WC_POS_PATH', plugin_dir_path( __FILE__ ) );
 define( 'WC_POS_URL', plugin_dir_url( __FILE__ ) );
@@ -149,6 +149,13 @@ final class WC_POS_Pro {
         // wp_mail() entirely before anything is sent, for any recipient
         // ending in @pos.local, regardless of which plugin or hook
         // triggered it.
+        //
+        // Bug fix: pre_wp_mail used to cancel the WHOLE email if any one
+        // recipient was a placeholder, so real recipients on the same email
+        // never got it either. The 'wp_mail' filter now removes just the
+        // placeholder addresses, and pre_wp_mail only cancels the email when
+        // no real recipient is left.
+        add_filter( 'wp_mail', array( $this, 'strip_pos_local_recipients' ), 999 );
         add_filter( 'pre_wp_mail', array( $this, 'block_pos_local_wp_mail' ), 10, 2 );
 
         // Initialize API Endpoints.
@@ -223,10 +230,46 @@ final class WC_POS_Pro {
      * there's no real person on the other end to receive it.
      */
     public function block_pos_local_email( $recipient, $order ) {
-        if ( $recipient && false !== strpos( $recipient, '@pos.local' ) ) {
-            return '';
+        if ( ! $recipient || ! is_string( $recipient ) ) {
+            return $recipient;
         }
-        return $recipient;
+        // WooCommerce recipients are a comma-separated list; drop only the
+        // placeholder addresses and keep any real ones.
+        $kept = array_filter( array_map( 'trim', explode( ',', $recipient ) ), function ( $address ) {
+            return '' !== $address && ! self::is_pos_placeholder_address( $address );
+        } );
+        return implode( ',', $kept );
+    }
+
+    /**
+     * True for an auto-generated walk-in placeholder address, including the
+     * "Name <address>" form. Matches the domain exactly, so an address like
+     * someone@pos.localhost.com is not caught.
+     */
+    public static function is_pos_placeholder_address( $address ) {
+        return is_string( $address ) && 1 === preg_match( '/@pos\.local\s*>?\s*$/i', trim( $address ) );
+    }
+
+    /**
+     * 'wp_mail' filter: remove placeholder addresses from the recipient
+     * list, leaving every real recipient in place.
+     */
+    public function strip_pos_local_recipients( $atts ) {
+        if ( ! is_array( $atts ) || empty( $atts['to'] ) ) {
+            return $atts;
+        }
+        $to_list = is_array( $atts['to'] ) ? $atts['to'] : explode( ',', $atts['to'] );
+        $kept    = array_values( array_filter( array_map( 'trim', $to_list ), function ( $address ) {
+            return '' !== $address && ! self::is_pos_placeholder_address( $address );
+        } ) );
+
+        if ( count( $kept ) < count( array_filter( array_map( 'trim', $to_list ) ) ) ) {
+            // Lets block_pos_local_wp_mail() tell "only placeholders" apart
+            // from an email that never had a To address.
+            $atts['wc_pos_removed_placeholders'] = true;
+        }
+        $atts['to'] = $kept;
+        return $atts;
     }
 
     /**
@@ -240,13 +283,23 @@ final class WC_POS_Pro {
      * there's nothing to actually deliver.
      */
     public function block_pos_local_wp_mail( $return, $atts ) {
-        $to      = $atts['to'] ?? '';
-        $to_list = is_array( $to ) ? $to : array( $to );
+        if ( null !== $return ) {
+            return $return; // Another plugin already handled this email.
+        }
 
-        foreach ( $to_list as $recipient ) {
-            if ( is_string( $recipient ) && false !== strpos( $recipient, '@pos.local' ) ) {
-                return true;
-            }
+        $to      = $atts['to'] ?? '';
+        $to_list = is_array( $to ) ? $to : explode( ',', (string) $to );
+        $real    = array_filter( array_map( 'trim', $to_list ), function ( $address ) {
+            return '' !== $address && ! self::is_pos_placeholder_address( $address );
+        } );
+
+        // Cancel only when placeholders were removed (or are still present)
+        // and no real recipient is left. An email with real recipients
+        // still goes out, and an email this plugin didn't touch is left
+        // alone.
+        $had_placeholders = ! empty( $atts['wc_pos_removed_placeholders'] ) || count( $real ) < count( array_filter( array_map( 'trim', $to_list ) ) );
+        if ( $had_placeholders && empty( $real ) ) {
+            return true;
         }
 
         return $return;

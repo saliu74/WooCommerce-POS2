@@ -499,7 +499,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             </div>
             <div>
                 <h3 class="text-base font-bold text-white">POS Terminal Locked</h3>
-                <p class="text-xs text-slate-400 mt-1">Enter Cashier PIN or Password to unlock</p>
+                <p class="text-xs text-slate-400 mt-1">Enter your PIN to unlock. First time? Enter your account password.</p>
             </div>
             <input type="password" id="lock-pin-input" placeholder="Enter your cashier PIN" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-center text-lg font-mono text-white focus:outline-none focus:border-amber-500" />
             <button onclick="unlockTerminal()" class="w-full bg-amber-600 hover:bg-amber-500 text-white font-extrabold text-xs py-3 rounded-xl transition">
@@ -653,7 +653,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-xs p-6 space-y-4 shadow-2xl">
             <div class="text-center">
                 <h3 class="font-bold text-white">Change My PIN</h3>
-                <p class="text-xs text-slate-400 mt-1">Requires your current PIN.</p>
+                <p class="text-xs text-slate-400 mt-1">Requires your current PIN (or your account password if you have not set a PIN yet).</p>
             </div>
             <div class="space-y-2">
                 <input type="password" id="change-pin-current" placeholder="Current PIN" autocomplete="off"
@@ -703,6 +703,20 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         // Reference + idempotency key for the sale currently being checked
         // out, reused across retries of the same sale (see processCheckout).
         let pendingCheckout = null;
+
+        // Security fix: names, SKUs and other text from the database used
+        // to be inserted into innerHTML unescaped. Everything that isn't a
+        // number we computed goes through escHtml(); values placed inside an
+        // onclick='...' JS string also go through escJsStr() first.
+        function escHtml(value) {
+            return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function(ch) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+            });
+        }
+        function escJsStr(value) {
+            return String(value === null || value === undefined ? '' : value)
+                .replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, ' ');
+        }
         let selectedCustomer = null;
         let selectedPaymentMethod = 'cash';
         // Delivery feature: 'pickup' (default) or 'delivery'. The HTML for
@@ -876,7 +890,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             }
 
             branchSelect.innerHTML = branchPickerBranches.map(b =>
-                '<option value="' + b.id + '"' + (b.id === currentBranchId ? ' selected' : '') + '>' + b.name + '</option>'
+                '<option value="' + escHtml(b.id) + '"' + (b.id === currentBranchId ? ' selected' : '') + '>' + escHtml(b.name) + '</option>'
             ).join('');
 
             await loadRegistersForPicker(branchSelect.value || branchPickerBranches[0].id);
@@ -906,7 +920,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 }
 
                 registerSelect.innerHTML = registers.map(r =>
-                    '<option value="' + r.id + '"' + (r.id === currentRegisterId ? ' selected' : '') + '>' + r.name + (r.location ? ' (' + r.location + ')' : '') + '</option>'
+                    '<option value="' + escHtml(r.id) + '"' + (r.id === currentRegisterId ? ' selected' : '') + '>' + escHtml(r.name) + (r.location ? ' (' + escHtml(r.location) + ')' : '') + '</option>'
                 ).join('');
             } catch (e) {
                 registerSelect.innerHTML = '<option value="">Could not load registers</option>';
@@ -1173,14 +1187,25 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                     document.getElementById('lock-screen-overlay').classList.add('hidden');
                     document.getElementById('lock-pin-input').value = '';
                     if (data.requiresSetup) {
-                        const newPin = prompt('Default PIN accepted. Please set a new personal PIN (4–8 digits):');
-                        if (newPin && /^\d{4,8}$/.test(newPin)) {
-                            await fetch(restUrl + '/pin/set', {
+                        // First-time unlock used the account password (the
+                        // shared default PIN 1234 is gone). Ask for a
+                        // personal PIN and send the password as proof.
+                        let newPin = prompt('Password accepted. Please set a personal PIN (4–8 digits):');
+                        while (newPin !== null && !/^\d{4,8}$/.test(newPin)) {
+                            newPin = prompt('A PIN must be 4 to 8 digits. Please enter a personal PIN:');
+                        }
+                        if (newPin !== null) {
+                            const setRes  = await fetch(restUrl + '/pin/set', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json', 'X-WP-Nonce': restNonce },
-                                body: JSON.stringify({ pin: newPin, currentPin: '1234' })
+                                body: JSON.stringify({ pin: newPin, currentPin: val })
                             });
-                            alert('PIN updated successfully.');
+                            const setData = await setRes.json();
+                            alert(setData.success
+                                ? 'PIN updated successfully.'
+                                : (setData.message || 'Could not set your PIN. Use Change My PIN to try again.'));
+                        } else {
+                            alert('No PIN set. You will be asked for your account password again next time.');
                         }
                     }
                 } else {
@@ -1282,7 +1307,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             // Logo
             const logoBlock = document.getElementById('receipt-logo-block');
             logoBlock.innerHTML = (showLogo && cfg.logoUrl)
-                ? '<img src="' + cfg.logoUrl + '" style="max-height:60px;max-width:' + w + ';object-fit:contain;" />'
+                ? '<img src="' + escHtml(cfg.logoUrl) + '" style="max-height:60px;max-width:' + w + ';object-fit:contain;" />'
                 : '';
 
             // Store name
@@ -1306,12 +1331,12 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             itemsEl.innerHTML = (orderData.items || []).map(item => {
                 const lineTotal = (item.unitPrice * item.quantity) - (item.discountAmount || 0);
                 if (fmt === 'minimal') {
-                    return '<div style="display:flex;justify-content:space-between;"><span>' + item.name + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
+                    return '<div style="display:flex;justify-content:space-between;"><span>' + escHtml(item.name) + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
                 } else if (fmt === 'compact') {
-                    return '<div style="display:flex;justify-content:space-between;"><span>' + item.name + ' × ' + item.quantity + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
+                    return '<div style="display:flex;justify-content:space-between;"><span>' + escHtml(item.name) + ' × ' + item.quantity + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
                 } else {
-                    let line = '<div style="display:flex;justify-content:space-between;"><span>' + item.name + ' × ' + item.quantity + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
-                    if (item.sku) line += '<div style="font-size:10px;color:#999;">SKU: ' + item.sku + '</div>';
+                    let line = '<div style="display:flex;justify-content:space-between;"><span>' + escHtml(item.name) + ' × ' + item.quantity + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
+                    if (item.sku) line += '<div style="font-size:10px;color:#999;">SKU: ' + escHtml(item.sku) + '</div>';
                     if (item.discountAmount > 0) line += '<div style="font-size:10px;color:#b45309;">Discount: -' + currencySymbol + item.discountAmount.toFixed(2) + '</div>';
                     return line;
                 }
@@ -1389,8 +1414,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             if (categories && categories.length > 0) {
                 html += categories.map(c => {
                     const isActive = selectedCategory === c.slug;
-                    const escapedSlug = c.slug.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-                    return '<button onclick="filterCategory(\'' + escapedSlug + '\')" id="cat-pill-' + c.slug + '" class="px-3 py-1.5 rounded-xl ' + (isActive ? 'bg-indigo-600 text-white font-bold' : 'bg-slate-800 text-slate-300 font-medium hover:bg-slate-700') + ' whitespace-nowrap transition">' + c.name + ' (' + c.count + ')</button>';
+                    const escapedSlug = escHtml(escJsStr(c.slug));
+                    return '<button onclick="filterCategory(\'' + escapedSlug + '\')" id="cat-pill-' + escHtml(c.slug) + '" class="px-3 py-1.5 rounded-xl ' + (isActive ? 'bg-indigo-600 text-white font-bold' : 'bg-slate-800 text-slate-300 font-medium hover:bg-slate-700') + ' whitespace-nowrap transition">' + escHtml(c.name) + ' (' + escHtml(c.count) + ')</button>';
                 }).join('');
             }
             bar.innerHTML = html;
@@ -1546,10 +1571,10 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 var stockQty = (p.stockQuantity !== undefined && p.stockQuantity !== null) ? p.stockQuantity : null;
                 var outOfStock = isProductOutOfStock(p);
                 var imgHtml = hasImg 
-                    ? '<img src="' + p.imageUrl + '" alt="Product" class="w-full h-full object-contain group-hover:scale-105 transition duration-200" />'
+                    ? '<img src="' + escHtml(p.imageUrl) + '" alt="Product" class="w-full h-full object-contain group-hover:scale-105 transition duration-200" />'
                     : '<div class="text-slate-600 flex flex-col items-center"><svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"></path></svg></div>';
                 var varTag = isVariable ? '<span class="absolute top-2 right-2 bg-indigo-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded uppercase">Variations</span>' : '';
-                var skuText = p.sku ? 'SKU: ' + p.sku : 'No SKU';
+                var skuText = p.sku ? 'SKU: ' + escHtml(p.sku) : 'No SKU';
                 var stockClass = outOfStock ? 'text-rose-400 font-bold' : (stockQty !== null && stockQty <= LOW_STOCK_THRESHOLD) ? 'text-amber-400 font-bold' : 'text-slate-400';
                 var stockLabel = outOfStock ? '✕ Out of stock' : (stockQty !== null && stockQty <= LOW_STOCK_THRESHOLD) ? '⚠ Low: ' + stockQty : (stockQty !== null ? stockQty + ' in stock' : 'In stock');
                 var cardClasses = 'pos-card bg-slate-800/90 border rounded-xl overflow-hidden transition flex flex-col justify-between shadow-md group min-h-[220px] '
@@ -1567,7 +1592,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                         '</div>' +
                         '<div class="p-2.5 flex-1 flex flex-col justify-between">' +
                             '<div>' +
-                                '<h3 class="font-bold text-xs text-white line-clamp-2 leading-snug">' + (p.name || 'Product') + '</h3>' +
+                                '<h3 class="font-bold text-xs text-white line-clamp-2 leading-snug">' + escHtml(p.name || 'Product') + '</h3>' +
                                 '<p class="text-[10px] text-slate-400 mt-0.5">' + skuText + '</p>' +
                             '</div>' +
                             '<div class="mt-2.5 flex items-center justify-between border-t border-slate-700/60 pt-2">' +
@@ -1625,9 +1650,9 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 list.innerHTML = prod.variations.map(function(v) {
                     var vPrice = parseFloat(v.price || v.regularPrice || prod.price || 0);
                     var vPriceStr = isNaN(vPrice) ? '0.00' : vPrice.toFixed(2);
-                    var safeName = (v.name || 'Option').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-                    var vImg = v.imageUrl ? '<img src="' + v.imageUrl + '" class="w-10 h-10 object-contain bg-slate-900 rounded-lg p-0.5 border border-slate-700" />' : '';
-                    var vSku = v.sku ? 'SKU: ' + v.sku : 'No SKU';
+                    var safeName = escHtml(escJsStr(v.name || 'Option'));
+                    var vImg = v.imageUrl ? '<img src="' + escHtml(v.imageUrl) + '" class="w-10 h-10 object-contain bg-slate-900 rounded-lg p-0.5 border border-slate-700" />' : '';
+                    var vSku = v.sku ? 'SKU: ' + escHtml(v.sku) : 'No SKU';
                     var stockVal = (v.stockQuantity !== undefined && v.stockQuantity !== null) ? v.stockQuantity : null;
                     // Bug fix (#1): a specific variation can be out of stock even
                     // when the parent/other variations are available — block it
@@ -1647,7 +1672,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                             '<div class="flex items-center space-x-3">' +
                                 vImg +
                                 '<div>' +
-                                    '<p class="text-xs font-bold text-white">' + (v.name || 'Option') + '</p>' +
+                                    '<p class="text-xs font-bold text-white">' + escHtml(v.name || 'Option') + '</p>' +
                                     '<p class="text-[10px] text-slate-400">' + vStockLabel + ' &bull; ' + vSku + '</p>' +
                                 '</div>' +
                             '</div>' +
@@ -1757,7 +1782,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
 
                 return '<div class="bg-slate-900 border border-slate-800 p-3 rounded-xl flex items-center justify-between text-xs space-x-2">' +
                         '<div class="truncate flex-1">' +
-                            '<p class="font-bold text-white truncate">' + item.name + stockBadge + '</p>' +
+                            '<p class="font-bold text-white truncate">' + escHtml(item.name) + stockBadge + '</p>' +
                             '<p class="text-[10px] text-slate-400 font-mono">' + currencySymbol + item.unitPrice.toFixed(2) + ' ea' + discountBadge + '</p>' +
                         '</div>' +
                         '<div class="flex items-center space-x-1.5 shrink-0">' +
@@ -2317,8 +2342,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 var contact = c.email || c.phone || 'No contact';
                 return '<div onclick="selectCustomerByIndex(' + idx + ')" class="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg cursor-pointer flex justify-between items-center transition">' +
                         '<div>' +
-                            '<p class="font-bold text-white">' + c.name + '</p>' +
-                            '<p class="text-[10px] text-slate-400">' + contact + '</p>' +
+                            '<p class="font-bold text-white">' + escHtml(c.name) + '</p>' +
+                            '<p class="text-[10px] text-slate-400">' + escHtml(contact) + '</p>' +
                         '</div>' +
                         '<span class="text-indigo-400 text-[10px] font-bold">Select</span>' +
                     '</div>';
@@ -2378,7 +2403,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 return '<div class="bg-slate-800 border border-slate-700 p-4 rounded-xl flex items-center justify-between">' +
                         '<div>' +
                             '<p class="font-bold text-sm text-white">Parked Cart #' + (idx + 1) + ' (' + p.items.length + ' items)</p>' +
-                            '<p class="text-xs text-slate-400">Customer: ' + custName + ' &bull; Time: ' + p.time + '</p>' +
+                            '<p class="text-xs text-slate-400">Customer: ' + escHtml(custName) + ' &bull; Time: ' + escHtml(p.time) + '</p>' +
                         '</div>' +
                         '<button onclick="resumeParkedCart(' + p.id + ')" class="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold px-3 py-1.5 rounded-lg transition">' +
                             'Resume Cart' +
@@ -2418,10 +2443,10 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                         var cashier = o.cashierName || 'Staff';
                         return '<div class="bg-slate-800 border border-slate-700 p-3.5 rounded-xl flex items-center justify-between text-xs">' +
                                 '<div>' +
-                                    '<p class="font-bold text-white">Order #' + num + ' &bull; ' + currencySymbol + tot + '</p>' +
-                                    '<p class="text-[10px] text-slate-400">Date: ' + dt + ' &bull; Cashier: ' + cashier + '</p>' +
+                                    '<p class="font-bold text-white">Order #' + escHtml(num) + ' &bull; ' + currencySymbol + tot + '</p>' +
+                                    '<p class="text-[10px] text-slate-400">Date: ' + escHtml(dt) + ' &bull; Cashier: ' + escHtml(cashier) + '</p>' +
                                 '</div>' +
-                                '<button onclick="reprintReceipt(' + o.id + ')" class="bg-slate-700 hover:bg-slate-600 text-slate-200 px-3 py-1.5 rounded-lg border border-slate-600 transition">' +
+                                '<button onclick="reprintReceipt(' + parseInt(o.id, 10) + ')" class="bg-slate-700 hover:bg-slate-600 text-slate-200 px-3 py-1.5 rounded-lg border border-slate-600 transition">' +
                                     'Reprint Receipt' +
                                 '</button>' +
                             '</div>';
