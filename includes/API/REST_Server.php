@@ -733,10 +733,16 @@ class REST_Server {
             ), 400 );
         }
 
+        // Return the server-calculated totals so the terminal prints the
+        // receipt from what was actually recorded, not its own estimate.
+        $tax_meta = $order_or_error->get_meta( '_wc_pos_tax_amount' );
+
         return rest_ensure_response( array(
-            'success' => true,
-            'orderId' => $order_or_error->get_id(),
-            'status'  => $order_or_error->get_status(),
+            'success'    => true,
+            'orderId'    => $order_or_error->get_id(),
+            'status'     => $order_or_error->get_status(),
+            'tax'        => '' !== $tax_meta ? (float) $tax_meta : (float) $order_or_error->get_total_tax(),
+            'grandTotal' => (float) $order_or_error->get_total(),
         ) );
     }
 
@@ -755,17 +761,29 @@ class REST_Server {
             return new \WP_REST_Response( array( 'success' => false, 'message' => __( 'Order not found.', 'wc-pos-pro' ) ), 404 );
         }
 
-        $items       = array();
-        $subtotal    = 0.0;
+        $items               = array();
+        $subtotal            = 0.0;
         $item_discount_total = 0.0;
+        $all_lines_have_meta = true;
 
         foreach ( $order->get_items() as $item ) {
             $quantity      = $item->get_quantity() ?: 1;
-            $line_subtotal = (float) $item->get_subtotal();
-            $line_total    = (float) $item->get_total();
-            $unit_price    = $line_subtotal / $quantity;
-            $discount      = max( 0, $line_subtotal - $line_total );
+            $original_meta = $item->get_meta( '_wc_pos_original_subtotal' );
             $product       = $item->get_product();
+
+            if ( '' !== $original_meta ) {
+                // Orders from v1.9.1+: original price and item-level discount
+                // are stored explicitly, separate from any coupon share.
+                $line_subtotal = (float) $original_meta;
+                $discount      = max( 0, (float) $item->get_meta( '_wc_pos_line_discount' ) );
+            } else {
+                // Older orders: subtotal - total (which also includes any
+                // coupon share on that line).
+                $all_lines_have_meta = false;
+                $line_subtotal       = (float) $item->get_subtotal();
+                $discount            = max( 0, $line_subtotal - (float) $item->get_total() );
+            }
+            $unit_price = $line_subtotal / $quantity;
 
             $items[] = array(
                 'name'           => $item->get_name(),
@@ -793,7 +811,25 @@ class REST_Server {
             }
         }
 
-        $total_discount = $item_discount_total + (float) $order->get_total_discount() + $fee_discount_total;
+        // Bug fix: this used to add get_total_discount() on top of the
+        // per-line discounts, but WooCommerce's discount total already IS
+        // the sum of (subtotal - total) across lines, so item discounts were
+        // counted twice on reprinted receipts. Coupon discounts are now
+        // taken from the coupon lines, and only when the per-line figures
+        // don't already include them (older orders).
+        $coupon_discount_total = 0.0;
+        if ( $all_lines_have_meta ) {
+            foreach ( $order->get_items( 'coupon' ) as $coupon_item ) {
+                $coupon_discount_total += (float) $coupon_item->get_discount();
+            }
+        }
+
+        $total_discount = $item_discount_total + $coupon_discount_total + $fee_discount_total;
+
+        // Tax-inclusive POS orders don't carry a separate tax line, so the
+        // amount is read from the meta SalesEngine stores on every order.
+        $tax_meta = $order->get_meta( '_wc_pos_tax_amount' );
+        $tax      = '' !== $tax_meta ? (float) $tax_meta : (float) $order->get_total_tax();
 
         return rest_ensure_response( array(
             'success'      => true,
@@ -801,7 +837,7 @@ class REST_Server {
             'items'        => $items,
             'subtotal'     => $subtotal,
             'totalDiscount' => $total_discount,
-            'tax'          => (float) $order->get_total_tax(),
+            'tax'          => $tax,
             'grandTotal'   => (float) $order->get_total(),
             'payments'     => $order->get_meta( '_wc_pos_payments' ) ?: array(),
             'changeDue'    => 0, // not stored historically; omitted on reprint
@@ -1079,7 +1115,11 @@ class REST_Server {
         // may have manually marked completed afterward too.
         $orders = wc_get_orders( array(
             'created_via' => 'wc_pos_pro',
-            'date_after'  => $shift->opened_at,
+            // Bug fix: 'date_after' isn't a wc_get_orders() argument, so it
+            // was silently ignored and the shift added up EVERY order this
+            // register had ever taken. opened_at is stored in GMT, so it's
+            // passed as a Unix timestamp, which WooCommerce compares in GMT.
+            'date_created' => '>=' . strtotime( $shift->opened_at . ' UTC' ),
             'status'      => array( 'wc-processing', 'wc-completed' ),
             'meta_key'    => '_wc_pos_register_id',
             'meta_value'  => $register_id,
