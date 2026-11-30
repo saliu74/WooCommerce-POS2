@@ -83,15 +83,106 @@ class SalesEngine {
         // --- Idempotency check: prevent duplicate order submission ---
         $idempotency_key = sanitize_text_field( $payload['idempotencyKey'] ?? '' );
         if ( $idempotency_key ) {
-            $existing_orders = wc_get_orders( array(
-                'meta_key'   => '_wc_pos_idempotency_key',
-                'meta_value' => $idempotency_key,
-                'limit'      => 1,
-            ) );
-            if ( ! empty( $existing_orders ) ) {
-                return $existing_orders[0];
+            // Only a completed sale counts as "already done" — a cancelled
+            // attempt (e.g. stock ran out) must not be replayed as success.
+            $existing_order = self::find_order_by_idempotency_key( $idempotency_key );
+            if ( $existing_order ) {
+                return $existing_order;
+            }
+
+            // Two identical requests arriving together (a double-tap, or a
+            // retry while the first is still running) would both pass the
+            // check above. Only one request can hold this lock; the other is
+            // told to wait. The lock is released when this request finishes.
+            $lock_name = 'wc_pos_checkout_lock_' . md5( $idempotency_key );
+            if ( ! self::acquire_lock( $lock_name, 120 ) ) {
+                return new \WP_Error(
+                    'checkout_in_progress',
+                    __( 'This sale is already being processed. Wait a moment, then check Order History before trying again.', 'wc-pos-pro' )
+                );
+            }
+
+            try {
+                // Re-check now that the lock is held: the other request may
+                // have finished between the first check and taking the lock.
+                $existing_order = self::find_order_by_idempotency_key( $idempotency_key );
+                if ( $existing_order ) {
+                    return $existing_order;
+                }
+                return self::create_pos_order_unlocked( $payload, $branch_id, $idempotency_key );
+            } finally {
+                self::release_lock( $lock_name );
             }
         }
+
+        return self::create_pos_order_unlocked( $payload, $branch_id, $idempotency_key );
+    }
+
+    /**
+     * Take a short-lived lock stored as a row in the options table.
+     * INSERT IGNORE on the unique option_name is atomic, unlike add_option()
+     * (which uses ON DUPLICATE KEY UPDATE and can let two callers "win").
+     * A lock older than $ttl seconds is treated as abandoned and taken over
+     * with a compare-and-swap UPDATE, so only one caller can take it over.
+     */
+    private static function acquire_lock( $name, $ttl ) {
+        global $wpdb;
+        $now = time();
+
+        $inserted = $wpdb->query( $wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+            $name, (string) $now
+        ) );
+        if ( $inserted ) {
+            return true;
+        }
+
+        $locked_at = $wpdb->get_var( $wpdb->prepare(
+            "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+            $name
+        ) );
+        if ( null === $locked_at ) {
+            // Released between our insert and this read — try once more.
+            return (bool) $wpdb->query( $wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                $name, (string) $now
+            ) );
+        }
+        if ( ( $now - (int) $locked_at ) < $ttl ) {
+            return false;
+        }
+
+        return (bool) $wpdb->query( $wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+            (string) $now, $name, $locked_at
+        ) );
+    }
+
+    private static function release_lock( $name ) {
+        global $wpdb;
+        $wpdb->delete( $wpdb->options, array( 'option_name' => $name ), array( '%s' ) );
+    }
+
+    /**
+     * A finished sale already recorded under this idempotency key, if any.
+     * Cancelled attempts (e.g. stock ran out) don't count, so they're never
+     * replayed to the terminal as a success.
+     */
+    private static function find_order_by_idempotency_key( $idempotency_key ) {
+        $orders = wc_get_orders( array(
+            'meta_key'   => '_wc_pos_idempotency_key',
+            'meta_value' => $idempotency_key,
+            'status'     => array( 'wc-processing', 'wc-completed', 'wc-on-hold' ),
+            'limit'      => 1,
+        ) );
+        return empty( $orders ) ? null : $orders[0];
+    }
+
+    /**
+     * The body of create_pos_order(), run after input validation and while
+     * holding the idempotency lock (when a key was supplied).
+     */
+    private static function create_pos_order_unlocked( $payload, $branch_id, $idempotency_key ) {
 
         // --- Bug fix (#1): hard stop on out-of-stock items BEFORE any order is
         // created. Previously, stock was only checked inside
@@ -311,11 +402,29 @@ class SalesEngine {
             // Subtotal uses the catalog price, so an authorized price
             // markdown shows up as a discount on the line (subtotal - total)
             // in WooCommerce and in reports, not as a silently lower price.
-            $catalog_price = self::get_catalog_unit_price( $product );
-            $order->add_product( $product, $quantity, array(
-                'subtotal' => max( $catalog_price, $unit_price ) * $quantity,
-                'total'    => max( 0, ( $unit_price * $quantity ) - $discount ),
+            $catalog_price     = self::get_catalog_unit_price( $product );
+            $original_subtotal = max( $catalog_price, $unit_price ) * $quantity;
+            $line_total        = max( 0, ( $unit_price * $quantity ) - $discount );
+
+            // Bug fix: applying a coupon makes WooCommerce reset every line's
+            // total back to its subtotal and then apply the coupon to that
+            // subtotal, which silently wiped out per-item discounts and
+            // price markdowns (customer charged more than the terminal
+            // showed). When a coupon is used, the line's subtotal is the
+            // already-discounted price, so the coupon applies on top of it —
+            // the same base the terminal uses. The original price and the
+            // item-level discount are kept in item meta for receipts.
+            $item_id = $order->add_product( $product, $quantity, array(
+                'subtotal' => $coupon_code ? $line_total : $original_subtotal,
+                'total'    => $line_total,
             ) );
+
+            $line_item = $item_id ? $order->get_item( $item_id ) : null;
+            if ( $line_item ) {
+                $line_item->update_meta_data( '_wc_pos_original_subtotal', round( $original_subtotal, 4 ) );
+                $line_item->update_meta_data( '_wc_pos_line_discount', round( $original_subtotal - $line_total, 4 ) );
+                $line_item->save();
+            }
 
             $stock_lines[] = array( 'product_id' => $target_id, 'quantity' => $quantity );
         }
@@ -494,6 +603,26 @@ class SalesEngine {
         $tax_amount = self::apply_pos_tax( $order );
         $order->update_meta_data( '_wc_pos_tax_amount', $tax_amount );
 
+        // Total discount given on this sale (item discounts and markdowns,
+        // coupon, manual order discount), stored once so reports don't have
+        // to reconstruct it — WooCommerce's own discount total can't be used
+        // for this when a coupon is applied (see the line-item note above).
+        $line_discounts = 0.0;
+        foreach ( $order->get_items() as $line_item ) {
+            $line_discounts += (float) $line_item->get_meta( '_wc_pos_line_discount' );
+        }
+        $fee_discounts = 0.0;
+        foreach ( $order->get_items( 'fee' ) as $fee_item ) {
+            if ( (float) $fee_item->get_total() < 0 ) {
+                $fee_discounts += abs( (float) $fee_item->get_total() );
+            }
+        }
+        $wc_discount = (float) $order->get_total_discount(); // = coupon share when a coupon is used, else the line discounts
+        $order->update_meta_data(
+            '_wc_pos_discount_total',
+            round( ( $coupon_code ? $line_discounts + $wc_discount : $wc_discount ) + $fee_discounts, 2 )
+        );
+
         // Flag (don't reject — the money is already collected) any gap
         // between what the terminal says it took and the recorded total.
         $collected = array_sum( wp_list_pluck( $payments, 'amount' ) );
@@ -517,6 +646,18 @@ class SalesEngine {
         do_action( 'wc_pos_order_created', $order->get_id(), $payload );
 
         return $order;
+    }
+
+    /**
+     * Total discount on a POS order for reporting. Uses the figure stored at
+     * sale time (v1.9.1+), falling back to WooCommerce's discount total for
+     * older orders.
+     *
+     * @param \WC_Order $order
+     */
+    public static function get_order_discount_total( $order ) {
+        $stored = $order->get_meta( '_wc_pos_discount_total' );
+        return '' !== $stored ? (float) $stored : (float) $order->get_total_discount();
     }
 
     /**

@@ -700,6 +700,9 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         // Whole-order coupon discount (separate from per-item discounts).
         // { code, discountType, discountAmount } once successfully applied.
         let appliedOrderDiscount = null;
+        // Reference + idempotency key for the sale currently being checked
+        // out, reused across retries of the same sale (see processCheckout).
+        let pendingCheckout = null;
         let selectedCustomer = null;
         let selectedPaymentMethod = 'cash';
         // Delivery feature: 'pickup' (default) or 'delivery'. The HTML for
@@ -2537,8 +2540,6 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
 
             const cashierName = '<?php echo esc_js( $user->display_name ); ?>';
             const payload = {
-                id:             'POS-' + Date.now(),
-                idempotencyKey: 'POS-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9),
                 registerId:     currentRegisterId || 'REG-MAIN',
                 branchId:       currentBranchId || 'default',
                 cashierId:      <?php echo intval( $user->ID ); ?>,
@@ -2559,6 +2560,22 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 payments,
             };
 
+            // Bug fix: the idempotency key used to be generated fresh on
+            // every click, so retrying after a network timeout (when the
+            // first request may actually have gone through) created a
+            // duplicate order. The same sale now reuses the same key until
+            // it succeeds, the server rejects it, or the sale changes.
+            const checkoutFingerprint = JSON.stringify(payload);
+            if (!pendingCheckout || pendingCheckout.fingerprint !== checkoutFingerprint) {
+                pendingCheckout = {
+                    fingerprint: checkoutFingerprint,
+                    id:          'POS-' + Date.now(),
+                    key:         'POS-' + Date.now() + '-' + Math.random().toString(36).slice(2, 11),
+                };
+            }
+            payload.id             = pendingCheckout.id;
+            payload.idempotencyKey = pendingCheckout.key;
+
             const btn = document.getElementById('btn-checkout');
             btn.disabled = true;
             btn.querySelector('span').textContent = 'Processing...';
@@ -2570,6 +2587,13 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                     body: JSON.stringify(payload),
                 });
                 const data = await res.json();
+
+                // A definite answer from the server (success or rejection)
+                // ends this attempt. A network error, or "already being
+                // processed", keeps the key so a retry stays safe.
+                if (data.code !== 'checkout_in_progress') {
+                    pendingCheckout = null;
+                }
 
                 if (data.success) {
                     // Print the receipt from the totals the server actually

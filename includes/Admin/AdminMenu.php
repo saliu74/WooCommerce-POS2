@@ -318,7 +318,11 @@ class AdminMenu {
 
         $orders = wc_get_orders( array(
             'created_via' => 'wc_pos_pro',
-            'date_after'  => $shift->opened_at,
+            // Bug fix: 'date_after' isn't a wc_get_orders() argument, so it
+            // was silently ignored and the shift added up EVERY order this
+            // register had ever taken. opened_at is stored in GMT, so it's
+            // passed as a Unix timestamp, which WooCommerce compares in GMT.
+            'date_created' => '>=' . strtotime( $shift->opened_at . ' UTC' ),
             'status'      => array( 'wc-processing', 'wc-completed' ),
             'meta_key'    => '_wc_pos_register_id',
             'meta_value'  => $register_id,
@@ -597,7 +601,7 @@ class AdminMenu {
         foreach ( $orders as $order ) {
             $total = (float) $order->get_total();
             $total_sales    += $total;
-            $total_discount += (float) $order->get_total_discount();
+            $total_discount += \WCPOS\Orders\SalesEngine::get_order_discount_total( $order );
             $order_count++;
 
             $payments = $order->get_meta( '_wc_pos_payments' );
@@ -666,7 +670,12 @@ class AdminMenu {
 
         $table  = $wpdb->prefix . 'wc_pos_shifts';
         $where  = array( 'opened_at BETWEEN %s AND %s' );
-        $params = array( $date_from . ' 00:00:00', $date_to . ' 23:59:59' );
+        // opened_at is stored in GMT while the picked dates are the store's
+        // local dates, so convert the range before comparing.
+        $params = array(
+            get_gmt_from_date( $date_from . ' 00:00:00' ),
+            get_gmt_from_date( $date_to . ' 23:59:59' ),
+        );
 
         if ( $branch_id ) {
             $where[]  = 'branch_id = %s';
@@ -693,8 +702,9 @@ class AdminMenu {
                 'registerId'     => $r->register_id,
                 'branchName'     => $branch_names[ $r->branch_id ] ?? $r->branch_id,
                 'cashierName'    => $r->cashier_name,
-                'openedAt'       => $r->opened_at,
-                'closedAt'       => $r->closed_at,
+                // Shown in the store's local time (stored in GMT).
+                'openedAt'       => $r->opened_at ? get_date_from_gmt( $r->opened_at ) : $r->opened_at,
+                'closedAt'       => $r->closed_at ? get_date_from_gmt( $r->closed_at ) : $r->closed_at,
                 'openingFloat'   => (float) $r->opening_float,
                 'totalSales'     => (float) $r->total_sales,
                 'cashSales'      => (float) $r->cash_sales,
@@ -774,7 +784,7 @@ class AdminMenu {
 
             $cashiers[ $cid ]['orderCount']++;
             $cashiers[ $cid ]['totalSales']    += (float) $order->get_total();
-            $cashiers[ $cid ]['totalDiscount'] += (float) $order->get_total_discount();
+            $cashiers[ $cid ]['totalDiscount'] += \WCPOS\Orders\SalesEngine::get_order_discount_total( $order );
         }
 
         $out = array();
@@ -806,7 +816,7 @@ class AdminMenu {
             }
             $branches[ $bid ]['orderCount']++;
             $branches[ $bid ]['totalSales']    += (float) $order->get_total();
-            $branches[ $bid ]['totalDiscount'] += (float) $order->get_total_discount();
+            $branches[ $bid ]['totalDiscount'] += \WCPOS\Orders\SalesEngine::get_order_discount_total( $order );
         }
 
         $branch_names     = $this->get_branch_names_map();

@@ -8,10 +8,26 @@ if ( ! defined( 'ABSPATH' ) ) {
 class Inventory {
 
     public static function init_hooks() {
-        // Stock deduction is handled entirely by reduce_stock_atomic() below.
-        // We prevent WooCommerce from deducting stock a second time when a POS
-        // order transitions to completed status.
-        add_filter( 'woocommerce_prevent_adjust_line_item_product_stock', '__return_true' );
+        // Stock for POS orders is handled entirely by reduce_stock_batch()
+        // below, so WooCommerce must not adjust it again when a POS order's
+        // line items are edited in wp-admin.
+        //
+        // Bug fix: this used to be '__return_true' for EVERY order, which
+        // also switched off WooCommerce's normal stock adjustment when staff
+        // edited online orders. Now it only applies to POS orders.
+        add_filter( 'woocommerce_prevent_adjust_line_item_product_stock', array( __CLASS__, 'prevent_adjust_for_pos_orders' ), 10, 2 );
+    }
+
+    /**
+     * @param bool                   $prevent Current value.
+     * @param \WC_Order_Item_Product $item    The line item being adjusted.
+     */
+    public static function prevent_adjust_for_pos_orders( $prevent, $item ) {
+        if ( $prevent || ! is_object( $item ) || ! method_exists( $item, 'get_order' ) ) {
+            return $prevent;
+        }
+        $order = $item->get_order();
+        return $order && 'wc_pos_pro' === $order->get_created_via();
     }
 
     /**
@@ -73,10 +89,16 @@ class Inventory {
             }
         }
 
-        // Lock in a consistent order to avoid deadlocks between concurrent sales.
+        // Lock in a consistent order (by the post that actually holds the
+        // stock) to avoid deadlocks between concurrent sales.
+        $sort_keys = array();
+        foreach ( $lines as $index => $line ) {
+            $p                   = wc_get_product( (int) $line['product_id'] );
+            $sort_keys[ $index ] = ( $p && $p->managing_stock() ) ? (int) $p->get_stock_managed_by_id() : (int) $line['product_id'];
+        }
         $lock_order = array_keys( $lines );
-        usort( $lock_order, function ( $a, $b ) use ( $lines ) {
-            return (int) $lines[ $a ]['product_id'] <=> (int) $lines[ $b ]['product_id'];
+        usort( $lock_order, function ( $a, $b ) use ( $sort_keys ) {
+            return $sort_keys[ $a ] <=> $sort_keys[ $b ];
         } );
 
         $new_stock_levels = array();
@@ -86,9 +108,8 @@ class Inventory {
 
         try {
             foreach ( $lock_order as $index ) {
-                $product_id = (int) $lines[ $index ]['product_id'];
-                $result     = self::deduct_line_locked(
-                    $product_id,
+                $result = self::deduct_line_locked(
+                    (int) $lines[ $index ]['product_id'],
                     (int) $lines[ $index ]['quantity'],
                     $order_id, $user_id, $user_name, $register_id, $reason, $branch_id
                 );
@@ -98,8 +119,10 @@ class Inventory {
                     return $result;
                 }
 
-                $new_stock_levels[ $index ] = $result;
-                $touched_ids[]              = $product_id;
+                $new_stock_levels[ $index ] = $result['new_stock'];
+                if ( $result['stock_id'] ) {
+                    $touched_ids[] = $result['stock_id'];
+                }
             }
 
             $wpdb->query( 'COMMIT' );
@@ -108,40 +131,99 @@ class Inventory {
             return new \WP_Error( 'inventory_exception', $e->getMessage() );
         }
 
-        // Bust WC's object cache so subsequent reads see the new stock.
-        foreach ( array_unique( $touched_ids ) as $product_id ) {
-            clean_post_cache( $product_id );
-            wc_delete_product_transients( $product_id );
-        }
+        self::sync_woocommerce_stock_state( array_unique( $touched_ids ) );
 
         ksort( $new_stock_levels );
         return $new_stock_levels;
     }
 
     /**
+     * Bug fix: the stock quantity is written with direct SQL (to stay inside
+     * the transaction), which bypasses WooCommerce. Without this, a product
+     * sold down to 0 at the till still showed "In stock" online, the product
+     * lookup table (used for shop filters/sorting) kept the old values, and
+     * no low-stock / out-of-stock notifications or stock hooks fired.
+     *
+     * Runs after COMMIT. It re-reads each product fresh and saves it so
+     * WooCommerce recalculates the stock status and lookup table. The stock
+     * quantity itself is unchanged by the save (only changed props are
+     * written), so a sale committed in between can't be overwritten.
+     *
+     * @param int[] $stock_ids IDs of the posts whose _stock was changed.
+     */
+    private static function sync_woocommerce_stock_state( array $stock_ids ) {
+        foreach ( $stock_ids as $stock_id ) {
+            clean_post_cache( $stock_id );
+            wc_delete_product_transients( $stock_id );
+
+            $product = wc_get_product( $stock_id );
+            if ( ! $product ) {
+                continue;
+            }
+
+            try {
+                $product->validate_props(); // Derives stock status from quantity.
+                $product->save();
+
+                if ( $product->is_type( 'variation' ) ) {
+                    do_action( 'woocommerce_variation_set_stock', $product );
+                    \WC_Product_Variable::sync( $product->get_parent_id() );
+                } else {
+                    do_action( 'woocommerce_product_set_stock', $product );
+                }
+            } catch ( \Throwable $e ) {
+                // The sale and stock deduction are already committed; a
+                // failure here only affects derived data, so log and carry on.
+                if ( function_exists( 'wc_get_logger' ) ) {
+                    wc_get_logger()->warning(
+                        sprintf( 'Stock status sync failed for product %d: %s', $stock_id, $e->getMessage() ),
+                        array( 'source' => 'wc-pos-pro' )
+                    );
+                }
+            }
+        }
+    }
+
+    /**
      * Checks and deducts one line. Must be called inside an open transaction;
      * never commits or rolls back itself — reduce_stock_batch() does that.
      *
-     * @return int|\WP_Error New stock level, or an error.
+     * @return array|\WP_Error [ 'new_stock' => int|null, 'stock_id' => int ]
+     *                         (stock_id 0 / new_stock null when the product
+     *                         doesn't track stock), or an error.
      */
     private static function deduct_line_locked( $product_id, $quantity, $order_id, $user_id, $user_name, $register_id, $reason, $branch_id ) {
         global $wpdb;
 
-        // Pessimistic Lock on WooCommerce stock meta.
-        $post_meta_table = $wpdb->postmeta;
-        $stock_row = $wpdb->get_row(
-            $wpdb->prepare(
-                "SELECT meta_value FROM {$post_meta_table} WHERE post_id = %d AND meta_key = '_stock' FOR UPDATE",
-                $product_id
-            )
-        );
-
-        if ( ! $stock_row ) {
-            return new \WP_Error( 'missing_stock', __( 'Product stock record not found.', 'wc-pos-pro' ) );
+        $product = wc_get_product( $product_id );
+        if ( ! $product ) {
+            return new \WP_Error( 'product_not_found', sprintf( __( 'Product ID %d could not be found.', 'wc-pos-pro' ), $product_id ) );
         }
 
-        $current_stock = (int) $stock_row->meta_value;
-        $product       = wc_get_product( $product_id );
+        // Bug fix: products that don't track stock used to fail with "stock
+        // record not found" (no _stock row) or get a meaningless negative
+        // _stock written. They're now sold without touching global stock.
+        // Variations whose stock is managed at the parent level are deducted
+        // from the parent, which is where WooCommerce keeps that stock.
+        $tracks_stock  = $product->managing_stock();
+        $stock_id      = $tracks_stock ? (int) $product->get_stock_managed_by_id() : 0;
+        $current_stock = 0;
+
+        if ( $tracks_stock ) {
+            // Pessimistic lock on WooCommerce stock meta.
+            $stock_row = $wpdb->get_row(
+                $wpdb->prepare(
+                    "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = '_stock' FOR UPDATE",
+                    $stock_id
+                )
+            );
+
+            if ( ! $stock_row ) {
+                return new \WP_Error( 'missing_stock', __( 'Product stock record not found.', 'wc-pos-pro' ) );
+            }
+
+            $current_stock = (int) $stock_row->meta_value;
+        }
 
         // Determine whether $product_id is a variation or a simple product,
         // so both the audit log and branch-stock lookups use the correct
@@ -190,21 +272,25 @@ class Inventory {
             }
         }
 
-        $new_stock = $current_stock - $quantity;
+        $new_stock = $tracks_stock ? $current_stock - $quantity : 0;
 
-        // Update stock directly via $wpdb to stay inside the transaction.
-        // Using wc_update_product_stock() here would trigger WC hooks that can
-        // issue their own queries and implicitly commit the transaction.
-        $updated = $wpdb->update(
-            $wpdb->postmeta,
-            array( 'meta_value' => $new_stock ),
-            array( 'post_id' => $product_id, 'meta_key' => '_stock' ),
-            array( '%d' ),
-            array( '%d', '%s' )
-        );
+        if ( $tracks_stock ) {
+            // Update stock directly via $wpdb to stay inside the transaction.
+            // wc_update_product_stock() would trigger WC hooks that can issue
+            // their own queries and implicitly commit the transaction; WC's
+            // derived state is refreshed after COMMIT instead (see
+            // sync_woocommerce_stock_state()).
+            $updated = $wpdb->update(
+                $wpdb->postmeta,
+                array( 'meta_value' => $new_stock ),
+                array( 'post_id' => $stock_id, 'meta_key' => '_stock' ),
+                array( '%d' ),
+                array( '%d', '%s' )
+            );
 
-        if ( false === $updated ) {
-            return new \WP_Error( 'stock_update_failed', __( 'Failed to update product stock.', 'wc-pos-pro' ) );
+            if ( false === $updated ) {
+                return new \WP_Error( 'stock_update_failed', __( 'Failed to update product stock.', 'wc-pos-pro' ) );
+            }
         }
 
         // Deduct the branch-specific allocation too, if one exists.
@@ -242,11 +328,14 @@ class Inventory {
                 'user_id'          => $user_id,
                 'user_name'        => $user_name,
                 'register_id'      => $register_id,
-                'reason'           => $reason,
+                'reason'           => $tracks_stock ? $reason : $reason . ' (stock not tracked)',
                 'created_at'       => current_time( 'mysql', true )
             )
         );
 
-        return $new_stock;
+        return array(
+            'new_stock' => $tracks_stock ? $new_stock : null,
+            'stock_id'  => $stock_id,
+        );
     }
 }
