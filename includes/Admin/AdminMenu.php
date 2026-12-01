@@ -36,18 +36,34 @@ class AdminMenu {
         add_action( 'wp_ajax_wc_pos_get_report', array( $this, 'ajax_get_report' ) );
     }
 
-    public function register_settings() {
-        // General / receipt options
-        foreach ( array(
-            'wc_pos_receipt_header',
-            'wc_pos_receipt_footer',
+    /**
+     * Settings groups, one per admin form. Each form must use its own group:
+     * when options.php saves a group it writes EVERY option registered in
+     * it, and any option missing from the submitted form is saved as empty.
+     * With all three forms sharing one group, saving one form blanked the
+     * other forms' settings (e.g. saving the Receipt Builder wiped the store
+     * phone and address).
+     */
+    const SETTINGS_GROUPS = array(
+        // POS > Settings
+        'wc_pos_settings_group' => array(
             'wc_pos_store_phone',
             'wc_pos_store_address',
             'wc_pos_enable_pessimistic_lock',
             'wc_pos_offline_sync_interval',
             'wc_pos_sound_effects',
             'wc_pos_default_payment_method',
-            // Receipt builder
+            'wc_pos_remove_data_on_uninstall', // Read by uninstall.php.
+        ),
+        // POS > Tax
+        'wc_pos_tax_group'      => array(
+            'wc_pos_tax_inclusive_prices',
+            'wc_pos_allow_tax_exempt_override',
+        ),
+        // POS > Receipt Builder
+        'wc_pos_receipt_group'  => array(
+            'wc_pos_receipt_header',
+            'wc_pos_receipt_footer',
             'wc_pos_receipt_logo_id',
             'wc_pos_receipt_show_logo',
             'wc_pos_receipt_show_store_name',
@@ -57,11 +73,14 @@ class AdminMenu {
             'wc_pos_receipt_show_cashier',
             'wc_pos_receipt_paper_width',
             'wc_pos_receipt_line_item_format',
-            // Tax
-            'wc_pos_tax_inclusive_prices',
-            'wc_pos_allow_tax_exempt_override',
-        ) as $option ) {
-            register_setting( 'wc_pos_options_group', $option );
+        ),
+    );
+
+    public function register_settings() {
+        foreach ( self::SETTINGS_GROUPS as $group => $options ) {
+            foreach ( $options as $option ) {
+                register_setting( $group, $option );
+            }
         }
     }
 
@@ -106,7 +125,7 @@ class AdminMenu {
             'priority'     => $prio,
             'is_active'    => 1,
         );
-        // Bug fix: the result of $wpdb->insert()/update() was never checked —
+        // The result of $wpdb->insert()/update() was never checked —
         // wp_send_json_success() ran unconditionally even when the write
         // silently failed at the database level, so the UI showed "saved"
         // and reloaded while nothing had actually been written.
@@ -182,7 +201,7 @@ class AdminMenu {
             $result       = $wpdb->insert( $table, $data );
         }
 
-        // Bug fix: this previously never checked whether the insert/update
+        // This previously never checked whether the insert/update
         // actually succeeded — wp_send_json_success() ran unconditionally,
         // so a silent database failure looked identical to a real save (the
         // page would reload with no error, and the branch simply wasn't
@@ -260,7 +279,7 @@ class AdminMenu {
             ) );
         }
 
-        // Bug fix: same class of issue as branch/tax rate save — the
+        // Same class of issue as branch/tax rate save — the
         // insert/update result was never checked, so a silent DB failure
         // looked identical to a successful save.
         if ( false === $result ) {
@@ -318,7 +337,7 @@ class AdminMenu {
 
         $orders = wc_get_orders( array(
             'created_via' => 'wc_pos_pro',
-            // Bug fix: 'date_after' isn't a wc_get_orders() argument, so it
+            // 'date_after' isn't a wc_get_orders() argument, so it
             // was silently ignored and the shift added up EVERY order this
             // register had ever taken. opened_at is stored in GMT, so it's
             // passed as a Unix timestamp, which WooCommerce compares in GMT.
@@ -689,7 +708,7 @@ class AdminMenu {
         $out          = array();
 
         foreach ( $rows as $r ) {
-            // Bug fix / feature: a force-closed shift (see Force Close Shift
+            // A force-closed shift (see Force Close Shift
             // in POS > Registers) has no real cash count — actual_cash and
             // cash_difference are stored as NULL, not 0.00, specifically so
             // this can be told apart from a normal shift that reconciled
@@ -927,7 +946,7 @@ class AdminMenu {
         <div class="wrap">
             <h1><?php esc_html_e( 'POS Settings', 'wc-pos-pro' ); ?></h1>
             <form method="post" action="options.php" style="background:#fff;padding:24px;border:1px solid #ccd0d4;border-radius:8px;max-width:900px;margin-top:20px;">
-                <?php settings_fields( 'wc_pos_options_group' ); do_settings_sections( 'wc-pos-pro-settings' ); ?>
+                <?php settings_fields( 'wc_pos_settings_group' ); do_settings_sections( 'wc-pos-pro-settings' ); ?>
                 <h2 class="title"><?php esc_html_e( 'Store Details', 'wc-pos-pro' ); ?></h2>
                 <table class="form-table">
                     <tr><th><label for="wc_pos_store_phone"><?php esc_html_e( 'Phone', 'wc-pos-pro' ); ?></label></th>
@@ -957,6 +976,12 @@ class AdminMenu {
                             <option value="split" <?php selected( get_option( 'wc_pos_default_payment_method' ), 'split' ); ?>><?php esc_html_e( 'Split', 'wc-pos-pro' ); ?></option>
                         </select></td></tr>
                 </table>
+                <h2 class="title" style="margin-top:30px;"><?php esc_html_e( 'Uninstall', 'wc-pos-pro' ); ?></h2>
+                <table class="form-table">
+                    <tr><th><?php esc_html_e( 'Remove Data', 'wc-pos-pro' ); ?></th>
+                        <td><label><input type="checkbox" name="wc_pos_remove_data_on_uninstall" value="1" <?php checked( 1, get_option( 'wc_pos_remove_data_on_uninstall', 0 ) ); ?> /> <?php esc_html_e( 'When the plugin is deleted, remove all POS tables, settings, the POS Cashier role and cashier PINs', 'wc-pos-pro' ); ?></label>
+                        <p class="description"><?php esc_html_e( 'WooCommerce orders and products are never deleted. Leave this off to keep POS data if you reinstall later.', 'wc-pos-pro' ); ?></p></td></tr>
+                </table>
                 <?php submit_button( __( 'Save Settings', 'wc-pos-pro' ) ); ?>
             </form>
         </div>
@@ -980,7 +1005,7 @@ class AdminMenu {
 
             <!-- Global tax behaviour options saved via WP options API -->
             <form method="post" action="options.php" style="background:#fff;padding:20px;border:1px solid #ccd0d4;border-radius:8px;max-width:700px;margin-bottom:30px;">
-                <?php settings_fields( 'wc_pos_options_group' ); ?>
+                <?php settings_fields( 'wc_pos_tax_group' ); ?>
                 <h2 class="title"><?php esc_html_e( 'Global Tax Behaviour', 'wc-pos-pro' ); ?></h2>
                 <table class="form-table">
                     <tr>
@@ -1065,7 +1090,7 @@ class AdminMenu {
         const posTaxNonce = '<?php echo esc_js( $nonce ); ?>';
         const posTaxAjaxUrl = '<?php echo esc_js( admin_url( 'admin-ajax.php' ) ); ?>';
 
-        // Bug fix: previously these calls did fetch(...).then(r => r.json())
+        // Previously these calls did fetch(...).then(r => r.json())
         // with no error handling at all. Any non-JSON response (a PHP notice
         // or warning printed before the JSON, a server error page, a security
         // plugin intercepting the request) made r.json() throw with no
@@ -1296,7 +1321,7 @@ class AdminMenu {
             $branch_names[ $b->id ] = $b->name;
         }
 
-        // Bug fix: the Force Close Shift button used to key off the
+        // The Force Close Shift button used to key off the
         // register's own 'status' column — but that column can drift out
         // of sync with reality (as happened here: a failed shift-close
         // left the shift row itself still 'active' while the register's
@@ -1780,7 +1805,7 @@ class AdminMenu {
 
         function posSetReportRange(preset) {
             const now = new Date();
-            // Bug fix: toISOString() converts to UTC, which can shift the
+            // toISOString() converts to UTC, which can shift the
             // displayed date by a day depending on the browser's local
             // timezone (relevant for anyone not on UTC, including Nigeria).
             // Build the YYYY-MM-DD string from local date parts instead.
@@ -2005,7 +2030,7 @@ class AdminMenu {
 
                 <!-- Settings form (left column) -->
                 <form method="post" action="options.php" style="background:#fff;padding:24px;border:1px solid #ccd0d4;border-radius:8px;flex:1;min-width:340px;max-width:600px;" id="receipt-builder-form">
-                    <?php settings_fields( 'wc_pos_options_group' ); ?>
+                    <?php settings_fields( 'wc_pos_receipt_group' ); ?>
 
                     <h2 class="title"><?php esc_html_e( 'Paper & Layout', 'wc-pos-pro' ); ?></h2>
                     <table class="form-table">

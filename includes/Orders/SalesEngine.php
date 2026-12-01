@@ -15,7 +15,7 @@ class SalesEngine {
         // transition instead of on "completed".
         add_action( 'woocommerce_order_status_processing', array( __CLASS__, 'on_order_reached_processing' ) );
 
-        // Bug fix (#3): surface the POS terminal reference on the admin order
+        // Surface the POS terminal reference on the admin order
         // screen so office staff can see it without digging through order meta.
         add_action( 'woocommerce_admin_order_data_after_billing_address', array( __CLASS__, 'render_terminal_reference_admin' ) );
     }
@@ -184,14 +184,8 @@ class SalesEngine {
      */
     private static function create_pos_order_unlocked( $payload, $branch_id, $idempotency_key ) {
 
-        // --- Bug fix (#1): hard stop on out-of-stock items BEFORE any order is
-        // created. Previously, stock was only checked inside
-        // Inventory::reduce_stock_atomic() *after* wc_create_order() already
-        // ran, which meant every rejected sale left behind a cancelled order
-        // record, and the check only looked at quantity — never at an
-        // explicitly-set 'outofstock' stock_status. This checks both, for
-        // every line item, and rejects the whole order up front if any item
-        // fails, with no order created and no stock touched.
+        // --- Stock pre-check: reject the whole sale before creating an order
+        // if any item is out of stock (by status or quantity). ---
         $stock_check_errors = array();
         $has_price_override = false;
         foreach ( $payload['items'] as $item_data ) {
@@ -209,7 +203,7 @@ class SalesEngine {
                 continue;
             }
 
-            // Security fix: unitPrice comes from the browser. Any difference
+            // unitPrice comes from the browser. Any difference
             // from the catalog price is a price override and is held to the
             // same authorization bar as a discount (checked below) — otherwise
             // a cashier could send unitPrice: 0 and bypass the discount gate.
@@ -328,19 +322,19 @@ class SalesEngine {
             return $discount_check;
         }
 
-        // Bug fix (traced by the client's activity-log plugin developer):
-        // customer_id was previously stored on the order with zero
-        // validation that it actually corresponds to a real WordPress user,
-        // and billing name fields were never populated on any POS order at
-        // all — regardless of whether a real customer was attached.
-        // Together, that let an order end up with BOTH a blank billing name
-        // AND a customer_id that doesn't resolve via get_user_by() — exactly
-        // the combination that crashed their logging plugin, which assumes
-        // any order with a truthy customer_id has a real, resolvable user
-        // behind it. True walk-in sales (no customer selected at all) are
-        // unaffected either way, since their customer_id is already 0.
+        // Only store a customer_id that resolves to a real user (some plugins
+        // assume it always does), and fill the billing name from that user.
         $customer_id = intval( $payload['customerId'] ?? 0 );
         $customer    = $customer_id ? get_user_by( 'id', $customer_id ) : false;
+        // The terminal can only search for customer accounts,
+        // so a sale attached to a staff/admin account can only come from a
+        // crafted request. Refuse it rather than silently recording it.
+        if ( $customer && ! \WCPOS\API\REST_Server::is_customer_account( $customer ) ) {
+            return new \WP_Error(
+                'invalid_customer',
+                __( 'The selected customer is not a customer account. Choose a different customer or sell as a walk-in.', 'wc-pos-pro' )
+            );
+        }
         if ( $customer_id && ! $customer ) {
             // Stale/invalid reference (e.g. the customer account was
             // deleted after being selected) — fall back to guest rather
@@ -371,7 +365,7 @@ class SalesEngine {
             }
         }
 
-        // Security fix: the cashier recorded on the order, the inventory log
+        // The cashier recorded on the order, the inventory log
         // and the reports is always the logged-in account — never the
         // cashierId/cashierName sent by the browser, which could be forged.
         $cashier      = wp_get_current_user();
@@ -406,14 +400,10 @@ class SalesEngine {
             $original_subtotal = max( $catalog_price, $unit_price ) * $quantity;
             $line_total        = max( 0, ( $unit_price * $quantity ) - $discount );
 
-            // Bug fix: applying a coupon makes WooCommerce reset every line's
-            // total back to its subtotal and then apply the coupon to that
-            // subtotal, which silently wiped out per-item discounts and
-            // price markdowns (customer charged more than the terminal
-            // showed). When a coupon is used, the line's subtotal is the
-            // already-discounted price, so the coupon applies on top of it —
-            // the same base the terminal uses. The original price and the
-            // item-level discount are kept in item meta for receipts.
+            // Applying a coupon resets each line total to its subtotal before
+            // discounting, which would wipe item discounts. So with a coupon,
+            // the subtotal is the already-discounted price (the base the
+            // terminal uses); the original price is kept in item meta.
             $item_id = $order->add_product( $product, $quantity, array(
                 'subtotal' => $coupon_code ? $line_total : $original_subtotal,
                 'total'    => $line_total,
@@ -429,7 +419,7 @@ class SalesEngine {
             $stock_lines[] = array( 'product_id' => $target_id, 'quantity' => $quantity );
         }
 
-        // Bug fix: stock for ALL lines is now deducted in one transaction.
+        // Stock for ALL lines is now deducted in one transaction.
         // Previously each line committed separately, so if line 3 failed,
         // lines 1–2 stayed deducted for an order that was then cancelled —
         // stock silently lost. Now a failure deducts nothing at all.
@@ -452,16 +442,8 @@ class SalesEngine {
             return new \WP_Error( 'stock_deduction_failed', $stock_result->get_error_message() );
         }
 
-        // Bug fix: WooCommerce's own core stock-reduction hook
-        // (wc_maybe_reduce_stock_levels) fires automatically on certain
-        // order status transitions — including pending -> processing, which
-        // is exactly the transition this order goes through a few lines
-        // below. Core has no way to know Inventory::reduce_stock_atomic()
-        // above already reduced stock directly via SQL, so without this it
-        // silently reduces the SAME stock a second time — a single sale of
-        // 1 unit was dropping stock by 2. Marking stock as already reduced
-        // here (the same flag core itself sets after its own reduction path)
-        // tells that hook to skip, since we've already handled it.
+        // Stock was already reduced above. Mark it so WooCommerce's own
+        // reduction on pending -> processing doesn't reduce it a second time.
         $order->get_data_store()->set_stock_reduced( $order->get_id(), true );
 
         // --- Attach POS metadata ---
@@ -512,22 +494,16 @@ class SalesEngine {
             }
         }
 
-        // --- Bug fix (#3): capture the cashier's order note / terminal reference ---
-        // Stored three ways so it's visible wherever staff might look for it:
-        //  1. customer_note   — shows in the standard "Customer provided note" box
-        //                       on the admin order screen and in order emails.
-        //  2. _wc_pos_terminal_reference meta — queryable/reportable independent
-        //                       of customer_note, and won't be clobbered if a
-        //                       genuine customer note is ever added separately.
-        //  3. An internal (non-customer-facing) order note in the activity log,
-        //                       timestamped, for an audit trail.
+        // --- Cashier's order note / terminal reference: stored as the customer
+        // note, as _wc_pos_terminal_reference meta (for reports), and as a
+        // private order note (see on_order_reached_processing()). ---
         $order_note = isset( $payload['orderNote'] ) ? sanitize_textarea_field( $payload['orderNote'] ) : '';
         if ( '' !== $order_note ) {
             $order->set_customer_note( $order_note );
             $order->update_meta_data( '_wc_pos_terminal_reference', $order_note );
         }
 
-        // Bug fix: this previously always set the same generic payment
+        // This previously always set the same generic payment
         // method/title regardless of what the cashier actually selected —
         // Cash, Card, and Bank Transfer all showed identically, and since
         // WooCommerce didn't recognize the fixed slug used here, most order
@@ -594,7 +570,7 @@ class SalesEngine {
 
         $order->calculate_totals();
 
-        // Bug fix: the terminal charges tax using the POS tax rates (POS >
+        // The terminal charges tax using the POS tax rates (POS >
         // Tax), but the order total was computed by WooCommerce's own tax
         // settings, so the recorded order total could differ from what was
         // collected. Apply the same POS rate on the server; when no POS rate
@@ -844,20 +820,10 @@ class SalesEngine {
     }
 
     /**
-     * Hard stop: reject the sale if this register has no active shift, OR
-     * if its active shift is stale (left open from a previous day, past the
-     * 8:00 AM cutoff for today). Enforced server-side so it can't be
-     * bypassed by a stale frontend state.
-     *
-     * Bug fix: previously this only checked that SOME active shift existed
-     * — indefinitely. That meant a shift opened once and never closed would
-     * keep authorizing sales forever, so a cashier who simply never bothered
-     * to open a fresh shift each morning never hit any block at all (the
-     * "already open" gate at shift-OPEN time only fires if someone actually
-     * tries to open a new one). Now checked at the point of SALE too: once
-     * it's 8:00 AM local time on any day after the shift was opened, that
-     * shift no longer authorizes new sales — it must be closed (and a new
-     * one opened for today) before selling can continue.
+     * Reject the sale if this register has no active shift, or if its shift
+     * is stale: opened on an earlier day and it's now past 8:00 AM local
+     * time. Currently not called (shift enforcement is disabled — see
+     * create_pos_order_unlocked()).
      */
     private static function require_open_shift( $register_id ) {
         global $wpdb;

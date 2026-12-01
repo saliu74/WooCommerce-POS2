@@ -17,19 +17,14 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
     <meta charset="<?php bloginfo( 'charset' ); ?>">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title><?php echo esc_html( $store_name ); ?> - POS Terminal Pro</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    colors: {
-                        brand: { 500: '#6366f1', 600: '#4f46e5' }
-                    }
-                }
-            }
-        }
-    </script>
+    <?php
+    // Prebuilt Tailwind CSS (see tailwind.config.js; rebuild with
+    // `npm run build:css`). Replaces the Tailwind Play CDN, which isn't meant
+    // for production and left the till unstyled whenever the internet dropped.
+    $pos_css_file = WC_POS_PATH . 'assets/css/pos-terminal.css';
+    $pos_css_ver  = file_exists( $pos_css_file ) ? WC_POS_VERSION . '.' . filemtime( $pos_css_file ) : WC_POS_VERSION;
+    ?>
+    <link rel="stylesheet" href="<?php echo esc_url( WC_POS_URL . 'assets/css/pos-terminal.css?ver=' . $pos_css_ver ); ?>">
     <style>
         @media print {
             /* Hide everything on the page */
@@ -48,7 +43,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
            has no scrollbar-hide utility by default. */
         .scrollbar-hide::-webkit-scrollbar { display: none; }
         .scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
-        /* Bug fix: the category pills bar was also using scrollbar-hide,
+        /* The category pills bar was also using scrollbar-hide,
            which removed the only visual cue that there were more categories
            to scroll to — cashiers had no way to tell "All Products" wasn't
            the whole list. A thin, subtle (but visible) scrollbar instead. */
@@ -183,7 +178,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                             Loading WooCommerce products...
                         </div>
                     </div>
-                    <!-- Bug fix: browsing previously had no way to reach
+                    <!-- Browsing previously had no way to reach
                          anything past the first ~100 products (WooCommerce's
                          default newest-first order, with no pagination at
                          all). This button loads and appends the next page. -->
@@ -245,7 +240,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                     </div>
                 </div>
 
-                <!-- Bug fix (UX): the checkout panel (totals, payment tabs,
+                <!-- The checkout panel (totals, payment tabs,
                      cash calculator, order note) could grow tall enough that
                      the Complete Sale button — the single most important
                      action on this screen — needed scrolling or zooming out
@@ -392,7 +387,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                             </div>
                         </div>
 
-                        <!-- Order Note / Terminal Reference (Bug fix #3) -->
+                        <!-- Order Note / Terminal Reference -->
                         <div class="space-y-1">
                             <label for="pos-order-note" class="text-slate-400 text-[11px]">Order Note / Terminal Reference (optional)</label>
                             <textarea id="pos-order-note" rows="2" maxlength="1000"
@@ -499,7 +494,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             </div>
             <div>
                 <h3 class="text-base font-bold text-white">POS Terminal Locked</h3>
-                <p class="text-xs text-slate-400 mt-1">Enter Cashier PIN or Password to unlock</p>
+                <p class="text-xs text-slate-400 mt-1">Enter your PIN to unlock. First time? Enter your account password.</p>
             </div>
             <input type="password" id="lock-pin-input" placeholder="Enter your cashier PIN" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-center text-lg font-mono text-white focus:outline-none focus:border-amber-500" />
             <button onclick="unlockTerminal()" class="w-full bg-amber-600 hover:bg-amber-500 text-white font-extrabold text-xs py-3 rounded-xl transition">
@@ -653,7 +648,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-xs p-6 space-y-4 shadow-2xl">
             <div class="text-center">
                 <h3 class="font-bold text-white">Change My PIN</h3>
-                <p class="text-xs text-slate-400 mt-1">Requires your current PIN.</p>
+                <p class="text-xs text-slate-400 mt-1">Requires your current PIN (or your account password if you have not set a PIN yet).</p>
             </div>
             <div class="space-y-2">
                 <input type="password" id="change-pin-current" placeholder="Current PIN" autocomplete="off"
@@ -703,6 +698,20 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         // Reference + idempotency key for the sale currently being checked
         // out, reused across retries of the same sale (see processCheckout).
         let pendingCheckout = null;
+
+        // Names, SKUs and other text from the database used
+        // to be inserted into innerHTML unescaped. Everything that isn't a
+        // number we computed goes through escHtml(); values placed inside an
+        // onclick='...' JS string also go through escJsStr() first.
+        function escHtml(value) {
+            return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function(ch) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+            });
+        }
+        function escJsStr(value) {
+            return String(value === null || value === undefined ? '' : value)
+                .replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, ' ');
+        }
         let selectedCustomer = null;
         let selectedPaymentMethod = 'cash';
         // Delivery feature: 'pickup' (default) or 'delivery'. The HTML for
@@ -738,7 +747,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             const sb = document.getElementById('pos-sidebar');
             const backdrop = document.getElementById('pos-sidebar-backdrop');
             if (sb) {
-                // Bug fix: previously only toggled 'hidden', which left the
+                // Previously only toggled 'hidden', which left the
                 // element with no display utility active below the lg
                 // breakpoint once shown (an <aside> defaults to display:block,
                 // breaking the flex-column icon layout). Toggling 'flex'
@@ -840,7 +849,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             }
         }
 
-        // Bug fix: previously branchPickerBranches only got populated when the
+        // Previously branchPickerBranches only got populated when the
         // picker modal was actually opened. On a returning session (branch
         // already remembered from localStorage), the picker never opens, so
         // this stayed an empty array all session — meaning the header label
@@ -876,7 +885,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             }
 
             branchSelect.innerHTML = branchPickerBranches.map(b =>
-                '<option value="' + b.id + '"' + (b.id === currentBranchId ? ' selected' : '') + '>' + b.name + '</option>'
+                '<option value="' + escHtml(b.id) + '"' + (b.id === currentBranchId ? ' selected' : '') + '>' + escHtml(b.name) + '</option>'
             ).join('');
 
             await loadRegistersForPicker(branchSelect.value || branchPickerBranches[0].id);
@@ -906,7 +915,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 }
 
                 registerSelect.innerHTML = registers.map(r =>
-                    '<option value="' + r.id + '"' + (r.id === currentRegisterId ? ' selected' : '') + '>' + r.name + (r.location ? ' (' + r.location + ')' : '') + '</option>'
+                    '<option value="' + escHtml(r.id) + '"' + (r.id === currentRegisterId ? ' selected' : '') + '>' + escHtml(r.name) + (r.location ? ' (' + escHtml(r.location) + ')' : '') + '</option>'
                 ).join('');
             } catch (e) {
                 registerSelect.innerHTML = '<option value="">Could not load registers</option>';
@@ -963,15 +972,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
 
             const reg = Array.isArray(registers) ? registers.find(r => r.id === currentRegisterId) : null;
 
-            // Bug fix: a remembered branch/register pairing that no longer
-            // corresponds to a real register (e.g. left over from earlier
-            // testing, or the register was deleted/reassigned) previously
-            // failed silently — the indicator would just show an ambiguous
-            // state, and every action after that point (checkout, shift
-            // open/close) was silently operating on a nonexistent register.
-            // Detected explicitly now, but only once we've confirmed a real
-            // response actually came back without that register in it —
-            // clear the stale selection and require picking a real one again.
+            // The remembered register no longer exists (deleted/reassigned):
+            // clear it and make the cashier pick a real one.
             if (!reg) {
                 localStorage.removeItem('wc_pos_branch_id');
                 localStorage.removeItem('wc_pos_register_id');
@@ -1124,15 +1126,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                     summaryBox.classList.remove('hidden');
                 }
 
-                // Bug fix: this previously trusted the "success" response and
-                // set currentShiftStatus optimistically on the client, with
-                // no re-check against the server. If the database update
-                // and the response ever disagreed for any reason, the
-                // terminal would keep showing the wrong status indefinitely
-                // with nothing to catch it. Now re-fetches the real status
-                // from the server right after every action, so the display
-                // always reflects what the database actually says rather
-                // than what the client assumes happened.
+                // Re-read the real status from the server rather than
+                // assuming the action took effect.
                 await refreshShiftStatus();
 
                 if (action === 'open') {
@@ -1173,14 +1168,25 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                     document.getElementById('lock-screen-overlay').classList.add('hidden');
                     document.getElementById('lock-pin-input').value = '';
                     if (data.requiresSetup) {
-                        const newPin = prompt('Default PIN accepted. Please set a new personal PIN (4–8 digits):');
-                        if (newPin && /^\d{4,8}$/.test(newPin)) {
-                            await fetch(restUrl + '/pin/set', {
+                        // First-time unlock used the account password (the
+                        // shared default PIN 1234 is gone). Ask for a
+                        // personal PIN and send the password as proof.
+                        let newPin = prompt('Password accepted. Please set a personal PIN (4–8 digits):');
+                        while (newPin !== null && !/^\d{4,8}$/.test(newPin)) {
+                            newPin = prompt('A PIN must be 4 to 8 digits. Please enter a personal PIN:');
+                        }
+                        if (newPin !== null) {
+                            const setRes  = await fetch(restUrl + '/pin/set', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json', 'X-WP-Nonce': restNonce },
-                                body: JSON.stringify({ pin: newPin, currentPin: '1234' })
+                                body: JSON.stringify({ pin: newPin, currentPin: val })
                             });
-                            alert('PIN updated successfully.');
+                            const setData = await setRes.json();
+                            alert(setData.success
+                                ? 'PIN updated successfully.'
+                                : (setData.message || 'Could not set your PIN. Use Change My PIN to try again.'));
+                        } else {
+                            alert('No PIN set. You will be asked for your account password again next time.');
                         }
                     }
                 } else {
@@ -1282,7 +1288,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             // Logo
             const logoBlock = document.getElementById('receipt-logo-block');
             logoBlock.innerHTML = (showLogo && cfg.logoUrl)
-                ? '<img src="' + cfg.logoUrl + '" style="max-height:60px;max-width:' + w + ';object-fit:contain;" />'
+                ? '<img src="' + escHtml(cfg.logoUrl) + '" style="max-height:60px;max-width:' + w + ';object-fit:contain;" />'
                 : '';
 
             // Store name
@@ -1306,12 +1312,12 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             itemsEl.innerHTML = (orderData.items || []).map(item => {
                 const lineTotal = (item.unitPrice * item.quantity) - (item.discountAmount || 0);
                 if (fmt === 'minimal') {
-                    return '<div style="display:flex;justify-content:space-between;"><span>' + item.name + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
+                    return '<div style="display:flex;justify-content:space-between;"><span>' + escHtml(item.name) + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
                 } else if (fmt === 'compact') {
-                    return '<div style="display:flex;justify-content:space-between;"><span>' + item.name + ' × ' + item.quantity + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
+                    return '<div style="display:flex;justify-content:space-between;"><span>' + escHtml(item.name) + ' × ' + item.quantity + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
                 } else {
-                    let line = '<div style="display:flex;justify-content:space-between;"><span>' + item.name + ' × ' + item.quantity + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
-                    if (item.sku) line += '<div style="font-size:10px;color:#999;">SKU: ' + item.sku + '</div>';
+                    let line = '<div style="display:flex;justify-content:space-between;"><span>' + escHtml(item.name) + ' × ' + item.quantity + '</span><span>' + currencySymbol + lineTotal.toFixed(2) + '</span></div>';
+                    if (item.sku) line += '<div style="font-size:10px;color:#999;">SKU: ' + escHtml(item.sku) + '</div>';
                     if (item.discountAmount > 0) line += '<div style="font-size:10px;color:#b45309;">Discount: -' + currencySymbol + item.discountAmount.toFixed(2) + '</div>';
                     return line;
                 }
@@ -1389,8 +1395,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             if (categories && categories.length > 0) {
                 html += categories.map(c => {
                     const isActive = selectedCategory === c.slug;
-                    const escapedSlug = c.slug.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-                    return '<button onclick="filterCategory(\'' + escapedSlug + '\')" id="cat-pill-' + c.slug + '" class="px-3 py-1.5 rounded-xl ' + (isActive ? 'bg-indigo-600 text-white font-bold' : 'bg-slate-800 text-slate-300 font-medium hover:bg-slate-700') + ' whitespace-nowrap transition">' + c.name + ' (' + c.count + ')</button>';
+                    const escapedSlug = escHtml(escJsStr(c.slug));
+                    return '<button onclick="filterCategory(\'' + escapedSlug + '\')" id="cat-pill-' + escHtml(c.slug) + '" class="px-3 py-1.5 rounded-xl ' + (isActive ? 'bg-indigo-600 text-white font-bold' : 'bg-slate-800 text-slate-300 font-medium hover:bg-slate-700') + ' whitespace-nowrap transition">' + escHtml(c.name) + ' (' + escHtml(c.count) + ')</button>';
                 }).join('');
             }
             bar.innerHTML = html;
@@ -1402,20 +1408,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             fetchProducts();
         }
 
-        // Fetch Catalog Products
-        // Bug fixes:
-        // (1) The product grid used to fetch a single hard-capped batch with
-        //     no way to request more — anything beyond that batch (WooCommerce's
-        //     newest-first default with no explicit ordering) was permanently
-        //     unreachable in a catalog of any real size.
-        // (2) The search box filtered that same capped batch client-side —
-        //     it never actually queried the server, so anything not already
-        //     loaded could never be found no matter how the store's full
-        //     catalog was searched.
-        // Fixed together: fetchProducts() now supports real pagination
-        // (append=true loads and appends the next page) and always sends the
-        // current search term to the server, which now returns a generous,
-        // non-paginated batch of every match rather than a capped subset.
+        // Fetch Catalog Products — server-side search and real pagination
+        // (append=true loads the next page).
         let currentProductPage = 1;
         let productTotalPages  = 1;
         let productSearchTerm  = '';
@@ -1423,16 +1417,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         let currentProductsAbortController = null;
 
         async function fetchProducts(page = 1, append = false) {
-            // Bug fix: this used to guard with a simple "one request at a
-            // time" flag that made a NEW request silently no-op if a
-            // previous one hadn't finished yet — which is exactly why a
-            // cashier could type a search and have nothing happen until
-            // they clicked Refresh: whatever they'd just typed was silently
-            // never fetched if the prior request was still in flight.
-            // AbortController fixes this properly — the newest request
-            // always wins, canceling whatever was still pending, and an
-            // aborted request's response (even if it somehow still arrives)
-            // is safely ignored rather than overwriting current results.
+            // Newest request wins: abort any request still in flight so a
+            // fresh search is never dropped, and ignore stale responses.
             if (currentProductsAbortController) {
                 currentProductsAbortController.abort();
             }
@@ -1521,7 +1507,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             const grid = document.getElementById('products-grid');
             if (!grid) return;
 
-            // Bug fix: this used to re-filter 'products' by whatever's typed
+            // This used to re-filter 'products' by whatever's typed
             // in the search box — redundant and actively wrong now that the
             // server performs the real search (see fetchProducts /
             // onProductSearchInput above). 'products' already IS the correct
@@ -1538,7 +1524,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 var isVariable = p.type === 'variable';
                 var priceVal = parseFloat(p.price || p.regularPrice || p.salePrice || 0);
                 var displayPrice = isNaN(priceVal) ? '0.00' : priceVal.toFixed(2);
-                // Bug fix (#1/#4): trust the backend's resolved stockStatus rather
+                // Trust the backend's resolved stockStatus rather
                 // than defaulting an undefined quantity to 10 (which silently
                 // treated unknown/parent-level stock as "always available").
                 // isProductOutOfStock() correctly aggregates variation stock for
@@ -1546,10 +1532,10 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 var stockQty = (p.stockQuantity !== undefined && p.stockQuantity !== null) ? p.stockQuantity : null;
                 var outOfStock = isProductOutOfStock(p);
                 var imgHtml = hasImg 
-                    ? '<img src="' + p.imageUrl + '" alt="Product" class="w-full h-full object-contain group-hover:scale-105 transition duration-200" />'
+                    ? '<img src="' + escHtml(p.imageUrl) + '" alt="Product" class="w-full h-full object-contain group-hover:scale-105 transition duration-200" />'
                     : '<div class="text-slate-600 flex flex-col items-center"><svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"></path></svg></div>';
                 var varTag = isVariable ? '<span class="absolute top-2 right-2 bg-indigo-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded uppercase">Variations</span>' : '';
-                var skuText = p.sku ? 'SKU: ' + p.sku : 'No SKU';
+                var skuText = p.sku ? 'SKU: ' + escHtml(p.sku) : 'No SKU';
                 var stockClass = outOfStock ? 'text-rose-400 font-bold' : (stockQty !== null && stockQty <= LOW_STOCK_THRESHOLD) ? 'text-amber-400 font-bold' : 'text-slate-400';
                 var stockLabel = outOfStock ? '✕ Out of stock' : (stockQty !== null && stockQty <= LOW_STOCK_THRESHOLD) ? '⚠ Low: ' + stockQty : (stockQty !== null ? stockQty + ' in stock' : 'In stock');
                 var cardClasses = 'pos-card bg-slate-800/90 border rounded-xl overflow-hidden transition flex flex-col justify-between shadow-md group min-h-[220px] '
@@ -1567,7 +1553,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                         '</div>' +
                         '<div class="p-2.5 flex-1 flex flex-col justify-between">' +
                             '<div>' +
-                                '<h3 class="font-bold text-xs text-white line-clamp-2 leading-snug">' + (p.name || 'Product') + '</h3>' +
+                                '<h3 class="font-bold text-xs text-white line-clamp-2 leading-snug">' + escHtml(p.name || 'Product') + '</h3>' +
                                 '<p class="text-[10px] text-slate-400 mt-0.5">' + skuText + '</p>' +
                             '</div>' +
                             '<div class="mt-2.5 flex items-center justify-between border-t border-slate-700/60 pt-2">' +
@@ -1579,7 +1565,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             }).join('');
         }
 
-        // Bug fix (#1): centralized out-of-stock check. For 'variable' products
+        // Centralized out-of-stock check. For 'variable' products
         // this trusts the backend-aggregated stockStatus (see resolve_stock() in
         // REST_Server.php) rather than the parent's own — often meaningless —
         // stock fields.
@@ -1625,11 +1611,11 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 list.innerHTML = prod.variations.map(function(v) {
                     var vPrice = parseFloat(v.price || v.regularPrice || prod.price || 0);
                     var vPriceStr = isNaN(vPrice) ? '0.00' : vPrice.toFixed(2);
-                    var safeName = (v.name || 'Option').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-                    var vImg = v.imageUrl ? '<img src="' + v.imageUrl + '" class="w-10 h-10 object-contain bg-slate-900 rounded-lg p-0.5 border border-slate-700" />' : '';
-                    var vSku = v.sku ? 'SKU: ' + v.sku : 'No SKU';
+                    var safeName = escHtml(escJsStr(v.name || 'Option'));
+                    var vImg = v.imageUrl ? '<img src="' + escHtml(v.imageUrl) + '" class="w-10 h-10 object-contain bg-slate-900 rounded-lg p-0.5 border border-slate-700" />' : '';
+                    var vSku = v.sku ? 'SKU: ' + escHtml(v.sku) : 'No SKU';
                     var stockVal = (v.stockQuantity !== undefined && v.stockQuantity !== null) ? v.stockQuantity : null;
-                    // Bug fix (#1): a specific variation can be out of stock even
+                    // A specific variation can be out of stock even
                     // when the parent/other variations are available — block it
                     // individually rather than only gating at the parent level.
                     var vOutOfStock = isProductOutOfStock(prod, v.id);
@@ -1647,7 +1633,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                             '<div class="flex items-center space-x-3">' +
                                 vImg +
                                 '<div>' +
-                                    '<p class="text-xs font-bold text-white">' + (v.name || 'Option') + '</p>' +
+                                    '<p class="text-xs font-bold text-white">' + escHtml(v.name || 'Option') + '</p>' +
                                     '<p class="text-[10px] text-slate-400">' + vStockLabel + ' &bull; ' + vSku + '</p>' +
                                 '</div>' +
                             '</div>' +
@@ -1667,7 +1653,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             addToCart(parentId, varName, price, varId);
         }
 
-        // Bug fix (#1): addToCart() is the single choke point every "add" path
+        // addToCart() is the single choke point every "add" path
         // funnels through (grid click, variation modal). Re-verifying stock
         // here — not just at render/click time — means a stale grid can never
         // actually get an out-of-stock item into the cart; it's the hard stop.
@@ -1757,7 +1743,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
 
                 return '<div class="bg-slate-900 border border-slate-800 p-3 rounded-xl flex items-center justify-between text-xs space-x-2">' +
                         '<div class="truncate flex-1">' +
-                            '<p class="font-bold text-white truncate">' + item.name + stockBadge + '</p>' +
+                            '<p class="font-bold text-white truncate">' + escHtml(item.name) + stockBadge + '</p>' +
                             '<p class="text-[10px] text-slate-400 font-mono">' + currencySymbol + item.unitPrice.toFixed(2) + ' ea' + discountBadge + '</p>' +
                         '</div>' +
                         '<div class="flex items-center space-x-1.5 shrink-0">' +
@@ -2021,7 +2007,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 return;
             }
 
-            // Bug fix: this previously applied the discount immediately with
+            // This previously applied the discount immediately with
             // no confirmation at all — the manager-PIN modal existed in the
             // markup but requireManagerPin() was never actually called from
             // here. The server independently enforces that the logged-in
@@ -2061,17 +2047,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 });
                 const data = await res.json();
                 if (data.success) {
-                    // Bug fix: closeManagerPinModal() sets managerPinCallback
-                    // to null — calling it BEFORE invoking the callback (the
-                    // previous order here) meant the callback had already
-                    // been wiped out by the time it was "invoked," so it
-                    // silently never ran. This affected every PIN-gated
-                    // discount: per-item discounts and the whole-order
-                    // percent/fixed discount both use this same function —
-                    // the PIN would verify successfully, the modal would
-                    // close, and nothing would actually apply. Capture the
-                    // callback in a local variable first, then close the
-                    // modal, then call it.
+                    // closeManagerPinModal() clears managerPinCallback, so
+                    // capture the callback before closing the modal.
                     const callback = managerPinCallback;
                     closeManagerPinModal();
                     if (callback) callback();
@@ -2195,7 +2172,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             const addressRow = document.getElementById('delivery-address-row');
             if (addressRow) addressRow.classList.toggle('hidden', type !== 'delivery');
 
-            // Bug fix: switching back to Pickup left a previously-entered
+            // Switching back to Pickup left a previously-entered
             // delivery fee sitting in the (now hidden) input — since the
             // total calculation only reads it when currentFulfillmentType
             // is 'delivery', this was harmless numerically, but re-clearing
@@ -2317,8 +2294,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 var contact = c.email || c.phone || 'No contact';
                 return '<div onclick="selectCustomerByIndex(' + idx + ')" class="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg cursor-pointer flex justify-between items-center transition">' +
                         '<div>' +
-                            '<p class="font-bold text-white">' + c.name + '</p>' +
-                            '<p class="text-[10px] text-slate-400">' + contact + '</p>' +
+                            '<p class="font-bold text-white">' + escHtml(c.name) + '</p>' +
+                            '<p class="text-[10px] text-slate-400">' + escHtml(contact) + '</p>' +
                         '</div>' +
                         '<span class="text-indigo-400 text-[10px] font-bold">Select</span>' +
                     '</div>';
@@ -2378,7 +2355,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 return '<div class="bg-slate-800 border border-slate-700 p-4 rounded-xl flex items-center justify-between">' +
                         '<div>' +
                             '<p class="font-bold text-sm text-white">Parked Cart #' + (idx + 1) + ' (' + p.items.length + ' items)</p>' +
-                            '<p class="text-xs text-slate-400">Customer: ' + custName + ' &bull; Time: ' + p.time + '</p>' +
+                            '<p class="text-xs text-slate-400">Customer: ' + escHtml(custName) + ' &bull; Time: ' + escHtml(p.time) + '</p>' +
                         '</div>' +
                         '<button onclick="resumeParkedCart(' + p.id + ')" class="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold px-3 py-1.5 rounded-lg transition">' +
                             'Resume Cart' +
@@ -2418,10 +2395,10 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                         var cashier = o.cashierName || 'Staff';
                         return '<div class="bg-slate-800 border border-slate-700 p-3.5 rounded-xl flex items-center justify-between text-xs">' +
                                 '<div>' +
-                                    '<p class="font-bold text-white">Order #' + num + ' &bull; ' + currencySymbol + tot + '</p>' +
-                                    '<p class="text-[10px] text-slate-400">Date: ' + dt + ' &bull; Cashier: ' + cashier + '</p>' +
+                                    '<p class="font-bold text-white">Order #' + escHtml(num) + ' &bull; ' + currencySymbol + tot + '</p>' +
+                                    '<p class="text-[10px] text-slate-400">Date: ' + escHtml(dt) + ' &bull; Cashier: ' + escHtml(cashier) + '</p>' +
                                 '</div>' +
-                                '<button onclick="reprintReceipt(' + o.id + ')" class="bg-slate-700 hover:bg-slate-600 text-slate-200 px-3 py-1.5 rounded-lg border border-slate-600 transition">' +
+                                '<button onclick="reprintReceipt(' + parseInt(o.id, 10) + ')" class="bg-slate-700 hover:bg-slate-600 text-slate-200 px-3 py-1.5 rounded-lg border border-slate-600 transition">' +
                                     'Reprint Receipt' +
                                 '</button>' +
                             '</div>';
@@ -2442,7 +2419,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             }
         }
 
-        // Bug fix: this button previously did nothing but show a generic
+        // This button previously did nothing but show a generic
         // browser alert ("Printing thermal receipt for Order #X") — it never
         // fetched the real order or touched the actual receipt template at
         // all. Now fetches the order's full detail and reuses the exact
@@ -2501,14 +2478,14 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
 
             const subtotal      = cart.reduce((acc, c) => acc + (c.unitPrice * c.quantity), 0);
             const totalDiscount = cart.reduce((acc, c) => acc + (c.discountAmount || 0), 0);
-            // Bug fix: this previously ignored appliedOrderDiscount entirely, so the
+            // This previously ignored appliedOrderDiscount entirely, so the
             // amount the cashier collected (tendered/change/split validation)
             // would still reflect the pre-coupon total even after a coupon
             // was successfully applied in the cart summary above.
             const couponDiscount = appliedOrderDiscount ? Math.min(appliedOrderDiscount.discountAmount, subtotal - totalDiscount) : 0;
             const netSubtotal   = subtotal - totalDiscount - couponDiscount;
             const tax           = taxInclusive ? netSubtotal - (netSubtotal / (1 + taxRate)) : netSubtotal * taxRate;
-            // Bug fix: same issue as the coupon discount above — this
+            // Same issue as the coupon discount above — this
             // previously ignored the delivery fee entirely, so a delivery
             // order's collected total (and change due) would be short by
             // exactly the fee amount shown in the cart summary.
@@ -2560,7 +2537,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 payments,
             };
 
-            // Bug fix: the idempotency key used to be generated fresh on
+            // The idempotency key used to be generated fresh on
             // every click, so retrying after a network timeout (when the
             // first request may actually have gone through) created a
             // duplicate order. The same sale now reuses the same key until
@@ -2662,7 +2639,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         initTheme();
         updateParkedBadge();
         updateBranchRegisterLabel();
-        // Bug fix: fetch the branches list on every load (not only when the
+        // Fetch the branches list on every load (not only when the
         // picker is opened) so the header can resolve a real branch NAME
         // instead of falling back to the raw ID — this was the visible
         // symptom of a deeper problem: a remembered branch/register that no

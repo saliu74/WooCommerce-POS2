@@ -1,0 +1,15 @@
+{
+  "name": "wc-pos-pro",
+  "private": true,
+  "description": "Build tooling for WooCommerce POS Pro (terminal CSS).",
+  "scripts": {
+    "build:css": "tailwindcss -c tailwind.config.js -i assets/src/pos-terminal.css -o assets/css/pos-terminal.css --minify",
+    "watch:css": "tailwindcss -c tailwind.config.js -i assets/src/pos-terminal.css -o assets/css/pos-terminal.css --watch",
+    "test": "php tests/run.php && node tests/terminal.test.js",
+    "test:php": "php tests/run.php",
+    "test:js": "node tests/terminal.test.js"
+  },
+  "devDependencies": {
+    "tailwindcss": "^3.4.19"
+  }
+}
