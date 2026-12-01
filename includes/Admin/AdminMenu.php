@@ -36,20 +36,34 @@ class AdminMenu {
         add_action( 'wp_ajax_wc_pos_get_report', array( $this, 'ajax_get_report' ) );
     }
 
-    public function register_settings() {
-        // General / receipt options
-        foreach ( array(
-            'wc_pos_receipt_header',
-            'wc_pos_receipt_footer',
+    /**
+     * Settings groups, one per admin form. Each form must use its own group:
+     * when options.php saves a group it writes EVERY option registered in
+     * it, and any option missing from the submitted form is saved as empty.
+     * With all three forms sharing one group, saving one form blanked the
+     * other forms' settings (e.g. saving the Receipt Builder wiped the store
+     * phone and address).
+     */
+    const SETTINGS_GROUPS = array(
+        // POS > Settings
+        'wc_pos_settings_group' => array(
             'wc_pos_store_phone',
             'wc_pos_store_address',
             'wc_pos_enable_pessimistic_lock',
             'wc_pos_offline_sync_interval',
             'wc_pos_sound_effects',
             'wc_pos_default_payment_method',
-            // Uninstall (read by uninstall.php; previously not settable at all)
-            'wc_pos_remove_data_on_uninstall',
-            // Receipt builder
+            'wc_pos_remove_data_on_uninstall', // Read by uninstall.php.
+        ),
+        // POS > Tax
+        'wc_pos_tax_group'      => array(
+            'wc_pos_tax_inclusive_prices',
+            'wc_pos_allow_tax_exempt_override',
+        ),
+        // POS > Receipt Builder
+        'wc_pos_receipt_group'  => array(
+            'wc_pos_receipt_header',
+            'wc_pos_receipt_footer',
             'wc_pos_receipt_logo_id',
             'wc_pos_receipt_show_logo',
             'wc_pos_receipt_show_store_name',
@@ -59,11 +73,14 @@ class AdminMenu {
             'wc_pos_receipt_show_cashier',
             'wc_pos_receipt_paper_width',
             'wc_pos_receipt_line_item_format',
-            // Tax
-            'wc_pos_tax_inclusive_prices',
-            'wc_pos_allow_tax_exempt_override',
-        ) as $option ) {
-            register_setting( 'wc_pos_options_group', $option );
+        ),
+    );
+
+    public function register_settings() {
+        foreach ( self::SETTINGS_GROUPS as $group => $options ) {
+            foreach ( $options as $option ) {
+                register_setting( $group, $option );
+            }
         }
     }
 
@@ -929,7 +946,7 @@ class AdminMenu {
         <div class="wrap">
             <h1><?php esc_html_e( 'POS Settings', 'wc-pos-pro' ); ?></h1>
             <form method="post" action="options.php" style="background:#fff;padding:24px;border:1px solid #ccd0d4;border-radius:8px;max-width:900px;margin-top:20px;">
-                <?php settings_fields( 'wc_pos_options_group' ); do_settings_sections( 'wc-pos-pro-settings' ); ?>
+                <?php settings_fields( 'wc_pos_settings_group' ); do_settings_sections( 'wc-pos-pro-settings' ); ?>
                 <h2 class="title"><?php esc_html_e( 'Store Details', 'wc-pos-pro' ); ?></h2>
                 <table class="form-table">
                     <tr><th><label for="wc_pos_store_phone"><?php esc_html_e( 'Phone', 'wc-pos-pro' ); ?></label></th>
@@ -988,7 +1005,7 @@ class AdminMenu {
 
             <!-- Global tax behaviour options saved via WP options API -->
             <form method="post" action="options.php" style="background:#fff;padding:20px;border:1px solid #ccd0d4;border-radius:8px;max-width:700px;margin-bottom:30px;">
-                <?php settings_fields( 'wc_pos_options_group' ); ?>
+                <?php settings_fields( 'wc_pos_tax_group' ); ?>
                 <h2 class="title"><?php esc_html_e( 'Global Tax Behaviour', 'wc-pos-pro' ); ?></h2>
                 <table class="form-table">
                     <tr>
@@ -2013,7 +2030,7 @@ class AdminMenu {
 
                 <!-- Settings form (left column) -->
                 <form method="post" action="options.php" style="background:#fff;padding:24px;border:1px solid #ccd0d4;border-radius:8px;flex:1;min-width:340px;max-width:600px;" id="receipt-builder-form">
-                    <?php settings_fields( 'wc_pos_options_group' ); ?>
+                    <?php settings_fields( 'wc_pos_receipt_group' ); ?>
 
                     <h2 class="title"><?php esc_html_e( 'Paper & Layout', 'wc-pos-pro' ); ?></h2>
                     <table class="form-table">

@@ -129,6 +129,40 @@ wcpos_test( 'only POS orders skip WooCommerce stock adjustment', function () {
     assert_same( true, Inventory::prevent_adjust_for_pos_orders( true, new Test_Item( new Test_Order( 'checkout' ) ) ), 'keeps an earlier true' );
 } );
 
+echo "\nAdmin settings forms\n";
+
+wcpos_test( 'each settings form posts exactly the options in its own group', function () {
+    $source = file_get_contents( dirname( __DIR__ ) . '/includes/Admin/AdminMenu.php' );
+    $groups = \WCPOS\Admin\AdminMenu::SETTINGS_GROUPS;
+
+    preg_match_all( '#<form method="post" action="options\.php".*?</form>#s', $source, $forms );
+    assert_same( count( $groups ), count( $forms[0] ), 'number of options.php forms' );
+
+    $seen = array();
+    foreach ( $forms[0] as $form ) {
+        if ( ! preg_match( "#settings_fields\(\s*'([a-z_]+)'\s*\)#", $form, $m ) ) {
+            throw new Exception( 'a settings form has no settings_fields() call' );
+        }
+        $group = $m[1];
+        if ( ! isset( $groups[ $group ] ) ) {
+            throw new Exception( "form uses unregistered group $group" );
+        }
+        if ( isset( $seen[ $group ] ) ) {
+            throw new Exception( "group $group is used by more than one form" );
+        }
+        $seen[ $group ] = true;
+
+        preg_match_all( '#name="(wc_pos_[a-z_]+)"#', $form, $fields );
+        $posted     = array_values( array_unique( $fields[1] ) );
+        $registered = $groups[ $group ];
+        sort( $posted );
+        sort( $registered );
+        // A registered option the form doesn't post would be blanked on save;
+        // a posted field that isn't registered would be silently ignored.
+        assert_same( $registered, $posted, "fields in the $group form" );
+    }
+} );
+
 $failures = $GLOBALS['wcpos_test_failures'];
 echo "\n" . ( empty( $failures ) ? 'All PHP tests passed.' : count( $failures ) . ' PHP test(s) failed.' ) . "\n";
 exit( empty( $failures ) ? 0 : 1 );

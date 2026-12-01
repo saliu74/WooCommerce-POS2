@@ -2,7 +2,7 @@
 
 A multi-branch, multi-register point-of-sale system built directly on top of WooCommerce. Cashiers ring up in-person sales from a dedicated terminal screen, while every product, stock level, customer, and order stays in perfect sync with your existing WooCommerce store — no separate POS catalog to maintain.
 
-**Current version:** 1.9.3
+**Current version:** 1.9.4
 
 ---
 
@@ -180,6 +180,6 @@ npm test             # PHP unit tests + terminal script checks
 ```
 
 - **CSS:** commit the rebuilt `assets/css/pos-terminal.css` along with template changes. CI fails if it is out of date.
-- **Tests:** `tests/run.php` covers the pure logic (email filtering, payments, prices, customer roles, the stock filter) with small WordPress stand-ins. `tests/terminal.test.js` checks the terminal's inline scripts parse and tests its HTML-escaping helpers. Code that needs a database (order creation, stock deduction, shifts) isn't covered and still needs a staging-site check.
+- **Tests:** `tests/run.php` covers the pure logic (email filtering, payments, prices, customer roles, the stock filter, settings-form groups) with small WordPress stand-ins. `tests/terminal.test.js` checks the terminal's inline scripts parse and tests its HTML-escaping helpers. Code that needs a database (order creation, stock deduction, shifts) isn't covered and still needs a staging-site check.
 - **CI:** `.github/workflows/ci.yml` lints every PHP file on PHP 8.0–8.4, runs both test suites, and checks the built CSS is current.
 - **Packaging:** `node_modules/`, `tests/`, `package*.json`, `tailwind.config.js`, `assets/src/` and `.github/` aren't needed in the plugin zip.
