@@ -3,7 +3,7 @@
  * Plugin Name: WooCommerce POS Pro (Enterprise Edition)
  * Plugin URI: https://github.com/saliu75/WooCommerce-pos-pro/
  * Description: Enterprise-grade, atomic inventory protected Point of Sale system built specifically for WooCommerce.
- * Version: 1.9.2
+ * Version: 1.9.3
  * Author: Muideen Saliu
  * Author URI: https://github.com/saliu74
  * License: GPL-2.0+
@@ -19,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit; // Exit if accessed directly.
 }
 
-define( 'WC_POS_VERSION', '1.9.2' );
+define( 'WC_POS_VERSION', '1.9.3' );
 define( 'WC_POS_FILE', __FILE__ );
 define( 'WC_POS_PATH', plugin_dir_path( __FILE__ ) );
 define( 'WC_POS_URL', plugin_dir_url( __FILE__ ) );
@@ -135,26 +135,10 @@ final class WC_POS_Pro {
         add_filter( 'woocommerce_email_recipient_customer_on_hold_order', array( $this, 'block_pos_local_email' ), 10, 2 );
         add_filter( 'woocommerce_email_recipient_customer_invoice', array( $this, 'block_pos_local_email' ), 10, 2 );
 
-        // Bug fix: the four filters above only cover WooCommerce's own
-        // order-status emails — but every new POS customer (including
-        // walk-ins with no real email) gets a genuine WordPress user
-        // account created via wp_create_user(), which other plugins can
-        // independently hook into. A separate email-verification plugin,
-        // for example, sends its own "please activate your account" email
-        // straight to whatever address that account was created with —
-        // completely bypassing the WooCommerce-specific filters above.
-        // Rather than try to enumerate every plugin that might attempt to
-        // email a placeholder address, block it at the source every email
-        // in WordPress passes through: pre_wp_mail can short-circuit
-        // wp_mail() entirely before anything is sent, for any recipient
-        // ending in @pos.local, regardless of which plugin or hook
-        // triggered it.
-        //
-        // Bug fix: pre_wp_mail used to cancel the WHOLE email if any one
-        // recipient was a placeholder, so real recipients on the same email
-        // never got it either. The 'wp_mail' filter now removes just the
-        // placeholder addresses, and pre_wp_mail only cancels the email when
-        // no real recipient is left.
+        // Every POS customer is a real WordPress user, so other plugins (e.g.
+        // email verification) can email a placeholder address directly. Catch
+        // that at the wp_mail level: strip placeholder recipients, and cancel
+        // the email only if no real recipient is left.
         add_filter( 'wp_mail', array( $this, 'strip_pos_local_recipients' ), 999 );
         add_filter( 'pre_wp_mail', array( $this, 'block_pos_local_wp_mail' ), 10, 2 );
 
@@ -165,27 +149,9 @@ final class WC_POS_Pro {
         // instantiated — its REST routes were unreachable/404 until this call.)
         WCPOS\API\Branches_Controller::init();
 
-        // Self-healing table check. activate() runs Tables::create_tables()
-        // once, but dbDelta() can occasionally fail to create a table on some
-        // hosting setups without throwing a visible error — as happened here
-        // with wc_pos_branches. Rather than require a manual deactivate/
-        // reactivate to retry, re-verify all expected tables whenever the
-        // plugin version changes (covers a fresh activation gap immediately,
-        // and re-checks again on every future update) and recreate anything
-        // missing. dbDelta() is always safe to re-run — it won't touch
-        // existing data, only creates what's missing or brings schema in line.
-        //
-        // Bug fix: this previously only called create_tables() when a table
-        // was found COMPLETELY missing — so a table that already existed
-        // from an earlier version, but was missing a newly-added COLUMN
-        // (e.g. transfer_sales, added to wc_pos_shifts for the Bank
-        // Transfer feature), never got that column added. dbDelta() only
-        // ever runs when re-invoked; "table exists" isn't the same as
-        // "schema is current." Any query referencing a column that hadn't
-        // actually been added yet would fail with a genuine database error
-        // — which is exactly what happened on shift close. Now it always
-        // re-runs on a version change, regardless of whether any table was
-        // fully missing, since dbDelta() is safe and idempotent either way.
+        // Self-healing schema: dbDelta() can silently fail on some hosts, and
+        // new columns are only added when it runs again. Re-run it on every
+        // version change (it's idempotent and never touches existing data).
         $verified_version = get_option( 'wc_pos_tables_verified_version', '' );
         if ( $verified_version !== WC_POS_VERSION ) {
             WCPOS\Database\Tables::create_tables();

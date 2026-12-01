@@ -17,19 +17,14 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
     <meta charset="<?php bloginfo( 'charset' ); ?>">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title><?php echo esc_html( $store_name ); ?> - POS Terminal Pro</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    colors: {
-                        brand: { 500: '#6366f1', 600: '#4f46e5' }
-                    }
-                }
-            }
-        }
-    </script>
+    <?php
+    // Prebuilt Tailwind CSS (see tailwind.config.js; rebuild with
+    // `npm run build:css`). Replaces the Tailwind Play CDN, which isn't meant
+    // for production and left the till unstyled whenever the internet dropped.
+    $pos_css_file = WC_POS_PATH . 'assets/css/pos-terminal.css';
+    $pos_css_ver  = file_exists( $pos_css_file ) ? WC_POS_VERSION . '.' . filemtime( $pos_css_file ) : WC_POS_VERSION;
+    ?>
+    <link rel="stylesheet" href="<?php echo esc_url( WC_POS_URL . 'assets/css/pos-terminal.css?ver=' . $pos_css_ver ); ?>">
     <style>
         @media print {
             /* Hide everything on the page */
@@ -48,7 +43,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
            has no scrollbar-hide utility by default. */
         .scrollbar-hide::-webkit-scrollbar { display: none; }
         .scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
-        /* Bug fix: the category pills bar was also using scrollbar-hide,
+        /* The category pills bar was also using scrollbar-hide,
            which removed the only visual cue that there were more categories
            to scroll to — cashiers had no way to tell "All Products" wasn't
            the whole list. A thin, subtle (but visible) scrollbar instead. */
@@ -183,7 +178,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                             Loading WooCommerce products...
                         </div>
                     </div>
-                    <!-- Bug fix: browsing previously had no way to reach
+                    <!-- Browsing previously had no way to reach
                          anything past the first ~100 products (WooCommerce's
                          default newest-first order, with no pagination at
                          all). This button loads and appends the next page. -->
@@ -245,7 +240,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                     </div>
                 </div>
 
-                <!-- Bug fix (UX): the checkout panel (totals, payment tabs,
+                <!-- The checkout panel (totals, payment tabs,
                      cash calculator, order note) could grow tall enough that
                      the Complete Sale button — the single most important
                      action on this screen — needed scrolling or zooming out
@@ -392,7 +387,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                             </div>
                         </div>
 
-                        <!-- Order Note / Terminal Reference (Bug fix #3) -->
+                        <!-- Order Note / Terminal Reference -->
                         <div class="space-y-1">
                             <label for="pos-order-note" class="text-slate-400 text-[11px]">Order Note / Terminal Reference (optional)</label>
                             <textarea id="pos-order-note" rows="2" maxlength="1000"
@@ -704,7 +699,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         // out, reused across retries of the same sale (see processCheckout).
         let pendingCheckout = null;
 
-        // Security fix: names, SKUs and other text from the database used
+        // Names, SKUs and other text from the database used
         // to be inserted into innerHTML unescaped. Everything that isn't a
         // number we computed goes through escHtml(); values placed inside an
         // onclick='...' JS string also go through escJsStr() first.
@@ -752,7 +747,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             const sb = document.getElementById('pos-sidebar');
             const backdrop = document.getElementById('pos-sidebar-backdrop');
             if (sb) {
-                // Bug fix: previously only toggled 'hidden', which left the
+                // Previously only toggled 'hidden', which left the
                 // element with no display utility active below the lg
                 // breakpoint once shown (an <aside> defaults to display:block,
                 // breaking the flex-column icon layout). Toggling 'flex'
@@ -854,7 +849,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             }
         }
 
-        // Bug fix: previously branchPickerBranches only got populated when the
+        // Previously branchPickerBranches only got populated when the
         // picker modal was actually opened. On a returning session (branch
         // already remembered from localStorage), the picker never opens, so
         // this stayed an empty array all session — meaning the header label
@@ -977,15 +972,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
 
             const reg = Array.isArray(registers) ? registers.find(r => r.id === currentRegisterId) : null;
 
-            // Bug fix: a remembered branch/register pairing that no longer
-            // corresponds to a real register (e.g. left over from earlier
-            // testing, or the register was deleted/reassigned) previously
-            // failed silently — the indicator would just show an ambiguous
-            // state, and every action after that point (checkout, shift
-            // open/close) was silently operating on a nonexistent register.
-            // Detected explicitly now, but only once we've confirmed a real
-            // response actually came back without that register in it —
-            // clear the stale selection and require picking a real one again.
+            // The remembered register no longer exists (deleted/reassigned):
+            // clear it and make the cashier pick a real one.
             if (!reg) {
                 localStorage.removeItem('wc_pos_branch_id');
                 localStorage.removeItem('wc_pos_register_id');
@@ -1138,15 +1126,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                     summaryBox.classList.remove('hidden');
                 }
 
-                // Bug fix: this previously trusted the "success" response and
-                // set currentShiftStatus optimistically on the client, with
-                // no re-check against the server. If the database update
-                // and the response ever disagreed for any reason, the
-                // terminal would keep showing the wrong status indefinitely
-                // with nothing to catch it. Now re-fetches the real status
-                // from the server right after every action, so the display
-                // always reflects what the database actually says rather
-                // than what the client assumes happened.
+                // Re-read the real status from the server rather than
+                // assuming the action took effect.
                 await refreshShiftStatus();
 
                 if (action === 'open') {
@@ -1427,20 +1408,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             fetchProducts();
         }
 
-        // Fetch Catalog Products
-        // Bug fixes:
-        // (1) The product grid used to fetch a single hard-capped batch with
-        //     no way to request more — anything beyond that batch (WooCommerce's
-        //     newest-first default with no explicit ordering) was permanently
-        //     unreachable in a catalog of any real size.
-        // (2) The search box filtered that same capped batch client-side —
-        //     it never actually queried the server, so anything not already
-        //     loaded could never be found no matter how the store's full
-        //     catalog was searched.
-        // Fixed together: fetchProducts() now supports real pagination
-        // (append=true loads and appends the next page) and always sends the
-        // current search term to the server, which now returns a generous,
-        // non-paginated batch of every match rather than a capped subset.
+        // Fetch Catalog Products — server-side search and real pagination
+        // (append=true loads the next page).
         let currentProductPage = 1;
         let productTotalPages  = 1;
         let productSearchTerm  = '';
@@ -1448,16 +1417,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         let currentProductsAbortController = null;
 
         async function fetchProducts(page = 1, append = false) {
-            // Bug fix: this used to guard with a simple "one request at a
-            // time" flag that made a NEW request silently no-op if a
-            // previous one hadn't finished yet — which is exactly why a
-            // cashier could type a search and have nothing happen until
-            // they clicked Refresh: whatever they'd just typed was silently
-            // never fetched if the prior request was still in flight.
-            // AbortController fixes this properly — the newest request
-            // always wins, canceling whatever was still pending, and an
-            // aborted request's response (even if it somehow still arrives)
-            // is safely ignored rather than overwriting current results.
+            // Newest request wins: abort any request still in flight so a
+            // fresh search is never dropped, and ignore stale responses.
             if (currentProductsAbortController) {
                 currentProductsAbortController.abort();
             }
@@ -1546,7 +1507,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             const grid = document.getElementById('products-grid');
             if (!grid) return;
 
-            // Bug fix: this used to re-filter 'products' by whatever's typed
+            // This used to re-filter 'products' by whatever's typed
             // in the search box — redundant and actively wrong now that the
             // server performs the real search (see fetchProducts /
             // onProductSearchInput above). 'products' already IS the correct
@@ -1563,7 +1524,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 var isVariable = p.type === 'variable';
                 var priceVal = parseFloat(p.price || p.regularPrice || p.salePrice || 0);
                 var displayPrice = isNaN(priceVal) ? '0.00' : priceVal.toFixed(2);
-                // Bug fix (#1/#4): trust the backend's resolved stockStatus rather
+                // Trust the backend's resolved stockStatus rather
                 // than defaulting an undefined quantity to 10 (which silently
                 // treated unknown/parent-level stock as "always available").
                 // isProductOutOfStock() correctly aggregates variation stock for
@@ -1604,7 +1565,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             }).join('');
         }
 
-        // Bug fix (#1): centralized out-of-stock check. For 'variable' products
+        // Centralized out-of-stock check. For 'variable' products
         // this trusts the backend-aggregated stockStatus (see resolve_stock() in
         // REST_Server.php) rather than the parent's own — often meaningless —
         // stock fields.
@@ -1654,7 +1615,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                     var vImg = v.imageUrl ? '<img src="' + escHtml(v.imageUrl) + '" class="w-10 h-10 object-contain bg-slate-900 rounded-lg p-0.5 border border-slate-700" />' : '';
                     var vSku = v.sku ? 'SKU: ' + escHtml(v.sku) : 'No SKU';
                     var stockVal = (v.stockQuantity !== undefined && v.stockQuantity !== null) ? v.stockQuantity : null;
-                    // Bug fix (#1): a specific variation can be out of stock even
+                    // A specific variation can be out of stock even
                     // when the parent/other variations are available — block it
                     // individually rather than only gating at the parent level.
                     var vOutOfStock = isProductOutOfStock(prod, v.id);
@@ -1692,7 +1653,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             addToCart(parentId, varName, price, varId);
         }
 
-        // Bug fix (#1): addToCart() is the single choke point every "add" path
+        // addToCart() is the single choke point every "add" path
         // funnels through (grid click, variation modal). Re-verifying stock
         // here — not just at render/click time — means a stale grid can never
         // actually get an out-of-stock item into the cart; it's the hard stop.
@@ -2046,7 +2007,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 return;
             }
 
-            // Bug fix: this previously applied the discount immediately with
+            // This previously applied the discount immediately with
             // no confirmation at all — the manager-PIN modal existed in the
             // markup but requireManagerPin() was never actually called from
             // here. The server independently enforces that the logged-in
@@ -2086,17 +2047,8 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 });
                 const data = await res.json();
                 if (data.success) {
-                    // Bug fix: closeManagerPinModal() sets managerPinCallback
-                    // to null — calling it BEFORE invoking the callback (the
-                    // previous order here) meant the callback had already
-                    // been wiped out by the time it was "invoked," so it
-                    // silently never ran. This affected every PIN-gated
-                    // discount: per-item discounts and the whole-order
-                    // percent/fixed discount both use this same function —
-                    // the PIN would verify successfully, the modal would
-                    // close, and nothing would actually apply. Capture the
-                    // callback in a local variable first, then close the
-                    // modal, then call it.
+                    // closeManagerPinModal() clears managerPinCallback, so
+                    // capture the callback before closing the modal.
                     const callback = managerPinCallback;
                     closeManagerPinModal();
                     if (callback) callback();
@@ -2220,7 +2172,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             const addressRow = document.getElementById('delivery-address-row');
             if (addressRow) addressRow.classList.toggle('hidden', type !== 'delivery');
 
-            // Bug fix: switching back to Pickup left a previously-entered
+            // Switching back to Pickup left a previously-entered
             // delivery fee sitting in the (now hidden) input — since the
             // total calculation only reads it when currentFulfillmentType
             // is 'delivery', this was harmless numerically, but re-clearing
@@ -2467,7 +2419,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
             }
         }
 
-        // Bug fix: this button previously did nothing but show a generic
+        // This button previously did nothing but show a generic
         // browser alert ("Printing thermal receipt for Order #X") — it never
         // fetched the real order or touched the actual receipt template at
         // all. Now fetches the order's full detail and reuses the exact
@@ -2526,14 +2478,14 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
 
             const subtotal      = cart.reduce((acc, c) => acc + (c.unitPrice * c.quantity), 0);
             const totalDiscount = cart.reduce((acc, c) => acc + (c.discountAmount || 0), 0);
-            // Bug fix: this previously ignored appliedOrderDiscount entirely, so the
+            // This previously ignored appliedOrderDiscount entirely, so the
             // amount the cashier collected (tendered/change/split validation)
             // would still reflect the pre-coupon total even after a coupon
             // was successfully applied in the cart summary above.
             const couponDiscount = appliedOrderDiscount ? Math.min(appliedOrderDiscount.discountAmount, subtotal - totalDiscount) : 0;
             const netSubtotal   = subtotal - totalDiscount - couponDiscount;
             const tax           = taxInclusive ? netSubtotal - (netSubtotal / (1 + taxRate)) : netSubtotal * taxRate;
-            // Bug fix: same issue as the coupon discount above — this
+            // Same issue as the coupon discount above — this
             // previously ignored the delivery fee entirely, so a delivery
             // order's collected total (and change due) would be short by
             // exactly the fee amount shown in the cart summary.
@@ -2585,7 +2537,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
                 payments,
             };
 
-            // Bug fix: the idempotency key used to be generated fresh on
+            // The idempotency key used to be generated fresh on
             // every click, so retrying after a network timeout (when the
             // first request may actually have gone through) created a
             // duplicate order. The same sale now reuses the same key until
@@ -2687,7 +2639,7 @@ $currency_symbol = function_exists('get_woocommerce_currency_symbol') ? html_ent
         initTheme();
         updateParkedBadge();
         updateBranchRegisterLabel();
-        // Bug fix: fetch the branches list on every load (not only when the
+        // Fetch the branches list on every load (not only when the
         // picker is opened) so the header can resolve a real branch NAME
         // instead of falling back to the raw ID — this was the visible
         // symptom of a deeper problem: a remembered branch/register that no

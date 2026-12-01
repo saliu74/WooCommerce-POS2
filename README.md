@@ -2,7 +2,7 @@
 
 A multi-branch, multi-register point-of-sale system built directly on top of WooCommerce. Cashiers ring up in-person sales from a dedicated terminal screen, while every product, stock level, customer, and order stays in perfect sync with your existing WooCommerce store — no separate POS catalog to maintain.
 
-**Current version:** 1.9.2
+**Current version:** 1.9.3
 
 ---
 
@@ -30,7 +30,7 @@ Registers can still be opened/closed as a shift with a cash-reconciliation summa
 
 - WordPress
 - WooCommerce (active) — the plugin will not initialize without it
-- PHP 7.4+ (uses namespaces, short array syntax, null coalescing)
+- PHP 8.0+ (as declared in the plugin header; WordPress blocks activation on older versions)
 - A modern browser for the terminal (Chrome/Safari/Edge/Firefox, desktop or mobile)
 
 ---
@@ -56,7 +56,12 @@ Registers can still be opened/closed as a shift with a cash-reconciliation summa
 wc-pos-pro/
 ├── wc-pos-pro.php                     # Bootstrap: activation/deactivation, hooks, rewrite rules,
 │                                       #   placeholder-email blocking
-├── uninstall.php                      # Full data cleanup (opt-in via a setting)
+├── uninstall.php                      # Full data cleanup (opt-in: POS → Settings → Uninstall)
+├── assets/
+│   ├── css/pos-terminal.css           # Built Tailwind CSS for the terminal (committed)
+│   └── src/pos-terminal.css           # Tailwind source; build with `npm run build:css`
+├── tests/                             # Dependency-free PHP + Node tests (see Development)
+├── tailwind.config.js / package.json  # CSS build tooling (not needed at runtime)
 ├── includes/
 │   ├── Autoloader.php                 # PSR-4-style autoloader for the WCPOS\ namespace
 │   ├── API/
@@ -78,7 +83,7 @@ wc-pos-pro/
     └── pos-terminal.php                # The entire terminal UI: HTML/Tailwind/vanilla JS, single file
 ```
 
-The terminal (`pos-terminal.php`) is a single self-contained template — no build step, no bundler. It loads Tailwind via CDN and talks to the REST API directly with `fetch()`.
+The terminal (`pos-terminal.php`) is a single template with vanilla JS that talks to the REST API directly with `fetch()`. Its styles come from the prebuilt `assets/css/pos-terminal.css`, served by your own site, so the till keeps its styling even if the internet connection drops.
 
 ---
 
@@ -163,3 +168,18 @@ Orders themselves remain standard WooCommerce orders (`wp_posts` + related table
 ## Support / Development Notes
 
 This plugin is actively maintained. Please bump `Version:` in the plugin header and `WC_POS_VERSION` in `wc-pos-pro.php` together on every change, however small — several parts of the plugin (table self-healing, cache-busting) key off this value matching.
+
+### Development
+
+Requires PHP 8.0+ and Node 20+ (Node is only needed for development, never on the live site).
+
+```bash
+npm install          # once: installs the Tailwind CLI
+npm run build:css    # after changing any classes in templates/pos-terminal.php
+npm test             # PHP unit tests + terminal script checks
+```
+
+- **CSS:** commit the rebuilt `assets/css/pos-terminal.css` along with template changes. CI fails if it is out of date.
+- **Tests:** `tests/run.php` covers the pure logic (email filtering, payments, prices, customer roles, the stock filter) with small WordPress stand-ins. `tests/terminal.test.js` checks the terminal's inline scripts parse and tests its HTML-escaping helpers. Code that needs a database (order creation, stock deduction, shifts) isn't covered and still needs a staging-site check.
+- **CI:** `.github/workflows/ci.yml` lints every PHP file on PHP 8.0–8.4, runs both test suites, and checks the built CSS is current.
+- **Packaging:** `node_modules/`, `tests/`, `package*.json`, `tailwind.config.js`, `assets/src/` and `.github/` aren't needed in the plugin zip.

@@ -12,7 +12,7 @@ class Inventory {
         // below, so WooCommerce must not adjust it again when a POS order's
         // line items are edited in wp-admin.
         //
-        // Bug fix: this used to be '__return_true' for EVERY order, which
+        // This used to be '__return_true' for EVERY order, which
         // also switched off WooCommerce's normal stock adjustment when staff
         // edited online orders. Now it only applies to POS orders.
         add_filter( 'woocommerce_prevent_adjust_line_item_product_stock', array( __CLASS__, 'prevent_adjust_for_pos_orders' ), 10, 2 );
@@ -138,16 +138,10 @@ class Inventory {
     }
 
     /**
-     * Bug fix: the stock quantity is written with direct SQL (to stay inside
-     * the transaction), which bypasses WooCommerce. Without this, a product
-     * sold down to 0 at the till still showed "In stock" online, the product
-     * lookup table (used for shop filters/sorting) kept the old values, and
-     * no low-stock / out-of-stock notifications or stock hooks fired.
-     *
-     * Runs after COMMIT. It re-reads each product fresh and saves it so
-     * WooCommerce recalculates the stock status and lookup table. The stock
-     * quantity itself is unchanged by the save (only changed props are
-     * written), so a sale committed in between can't be overwritten.
+     * Stock is written with direct SQL inside the transaction, bypassing
+     * WooCommerce. After COMMIT, re-save each product so WooCommerce updates
+     * its stock status, lookup table, notifications and stock hooks. The
+     * save only writes changed props, so it can't overwrite a newer sale.
      *
      * @param int[] $stock_ids IDs of the posts whose _stock was changed.
      */
@@ -200,7 +194,7 @@ class Inventory {
             return new \WP_Error( 'product_not_found', sprintf( __( 'Product ID %d could not be found.', 'wc-pos-pro' ), $product_id ) );
         }
 
-        // Bug fix: products that don't track stock used to fail with "stock
+        // Products that don't track stock used to fail with "stock
         // record not found" (no _stock row) or get a meaningless negative
         // _stock written. They're now sold without touching global stock.
         // Variations whose stock is managed at the parent level are deducted

@@ -17,7 +17,7 @@ class Branches_Controller extends WP_REST_Controller {
     protected $rest_base = 'branches';
 
     /**
-     * Bug fix: previously called register_routes() immediately, rather than
+     * Previously called register_routes() immediately, rather than
      * hooking into 'rest_api_init' the way REST_Server.php correctly does.
      * That happened to work by accident of plugins_loaded firing before
      * rest_api_init on every request, but it's not the documented/safe
@@ -154,7 +154,7 @@ class Branches_Controller extends WP_REST_Controller {
         $id = 'br_' . wp_generate_password( 12, false );
         $table = $wpdb->prefix . 'wc_pos_branches';
 
-        // Bug fix: restrict status to known values rather than accepting any
+        // Restrict status to known values rather than accepting any
         // arbitrary string, which would silently break admin UI status
         // filters/badges built against a fixed set of statuses.
         $status = sanitize_text_field( $request->get_param( 'status' ) ?? 'active' );
@@ -199,7 +199,7 @@ class Branches_Controller extends WP_REST_Controller {
             return new WP_Error( 'wc_pos_branch_not_found', __( 'Branch not found.', 'wc-pos-pro' ), array( 'status' => 404 ) );
         }
 
-        // Bug fix: every field was being run through sanitize_textarea_field(),
+        // Every field was being run through sanitize_textarea_field(),
         // even single-line fields like name/code/phone/status — harmless in
         // practice (textarea sanitization is a superset of text-field
         // sanitization for these values) but not the right function, and

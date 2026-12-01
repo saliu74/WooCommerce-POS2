@@ -1,0 +1,4 @@
+/* Source for assets/css/pos-terminal.css — build with: npm run build:css */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
