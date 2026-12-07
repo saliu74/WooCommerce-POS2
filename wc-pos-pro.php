@@ -3,7 +3,7 @@
  * Plugin Name: WooCommerce POS Pro (Enterprise Edition)
  * Plugin URI: https://github.com/saliu75/WooCommerce-pos-pro/
  * Description: Enterprise-grade, atomic inventory protected Point of Sale system built specifically for WooCommerce.
- * Version: 1.9.4
+ * Version: 1.9.5
  * Author: Muideen Saliu
  * Author URI: https://github.com/saliu74
  * License: GPL-2.0+
@@ -19,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit; // Exit if accessed directly.
 }
 
-define( 'WC_POS_VERSION', '1.9.4' );
+define( 'WC_POS_VERSION', '1.9.5' );
 define( 'WC_POS_FILE', __FILE__ );
 define( 'WC_POS_PATH', plugin_dir_path( __FILE__ ) );
 define( 'WC_POS_URL', plugin_dir_url( __FILE__ ) );
@@ -171,10 +171,12 @@ final class WC_POS_Pro {
         // Initialize Admin Submenu.
         if ( is_admin() ) {
             WCPOS\Admin\AdminMenu::get_instance();
+            WCPOS\Admin\OrderDateRepair::init();
         }
 
         // Register POS Order Hooks.
         WCPOS\Orders\SalesEngine::init_hooks();
+        WCPOS\Orders\OrderDates::init_hooks();
 
         // Register Inventory Integrity Listeners.
         WCPOS\POS\Inventory::init_hooks();

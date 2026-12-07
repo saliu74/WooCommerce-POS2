@@ -7,18 +7,34 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Inventory {
 
+    /** Order meta set on POS orders whose items carry WooCommerce's _reduced_stock markers (v1.9.5+). */
+    const MARKERS_META = '_wc_pos_stock_markers';
+
+    /** Item meta: quantity taken from the branch allocation, so it can be put back on cancel. */
+    const BRANCH_REDUCED_META = '_wc_pos_branch_reduced';
+
+    /** Quantities about to be returned by WooCommerce, captured per order before it deletes the markers. */
+    private static $pending_restore = array();
+
     public static function init_hooks() {
-        // Stock for POS orders is handled entirely by reduce_stock_batch()
-        // below, so WooCommerce must not adjust it again when a POS order's
-        // line items are edited in wp-admin.
-        //
-        // This used to be '__return_true' for EVERY order, which
-        // also switched off WooCommerce's normal stock adjustment when staff
-        // edited online orders. Now it only applies to POS orders.
+        // WooCommerce must not adjust stock for POS line items it has no
+        // record of (older POS orders), or it would deduct them a second time.
         add_filter( 'woocommerce_prevent_adjust_line_item_product_stock', array( __CLASS__, 'prevent_adjust_for_pos_orders' ), 10, 2 );
+
+        // WooCommerce returns stock on cancel / pending payment (priority 10)
+        // and deducts it again if the order is reopened. Keep branch stock
+        // and the inventory log in step with that.
+        add_action( 'woocommerce_order_status_cancelled', array( __CLASS__, 'before_wc_restore' ), 5, 2 );
+        add_action( 'woocommerce_order_status_pending', array( __CLASS__, 'before_wc_restore' ), 5, 2 );
+        add_action( 'woocommerce_restore_order_stock', array( __CLASS__, 'after_wc_restore' ) );
+        add_action( 'woocommerce_reduce_order_stock', array( __CLASS__, 'after_wc_reduce' ) );
     }
 
     /**
+     * Blocks WooCommerce's stock adjustment on wp-admin line-item edits only
+     * for POS items it has no _reduced_stock record of. Orders from v1.9.5 on
+     * carry the markers, so WooCommerce can adjust them like any other order.
+     *
      * @param bool                   $prevent Current value.
      * @param \WC_Order_Item_Product $item    The line item being adjusted.
      */
@@ -27,7 +43,290 @@ class Inventory {
             return $prevent;
         }
         $order = $item->get_order();
-        return $order && 'wc_pos_pro' === $order->get_created_via();
+        if ( ! self::is_pos_order( $order ) || 'yes' === $order->get_meta( self::MARKERS_META ) ) {
+            return false;
+        }
+        return '' === (string) $item->get_meta( '_reduced_stock' );
+    }
+
+    /** @param mixed $order */
+    public static function is_pos_order( $order ) {
+        return is_object( $order ) && method_exists( $order, 'get_created_via' ) && 'wc_pos_pro' === $order->get_created_via();
+    }
+
+    /**
+     * Records a POS sale's deduction the way WooCommerce records its own:
+     * _reduced_stock on each stock-tracked item, the order's "stock reduced"
+     * flag, and a "Stock levels reduced" note.
+     *
+     * @param \WC_Order $order
+     * @param array     $lines   Lines passed to reduce_stock_batch(), each with an 'item'.
+     * @param array     $details Per-line details filled in by reduce_stock_batch().
+     */
+    public static function mark_order_stock_reduced( $order, array $lines, array $details ) {
+        $changes = array();
+
+        foreach ( $lines as $index => $line ) {
+            $item = $line['item'] ?? null;
+            $d    = $details[ $index ] ?? null;
+            if ( ! $item || ! $d ) {
+                continue;
+            }
+            if ( null !== $d['new_stock'] ) {
+                $item->update_meta_data( '_reduced_stock', (int) $line['quantity'] );
+                $changes[] = sprintf( '%s %d&rarr;%d', $item->get_name(), $d['previous_stock'], $d['new_stock'] );
+            }
+            if ( $d['branch_qty'] > 0 ) {
+                $item->update_meta_data( self::BRANCH_REDUCED_META, (int) $d['branch_qty'] );
+            }
+            $item->save();
+        }
+
+        $order->update_meta_data( self::MARKERS_META, 'yes' );
+        $order->get_data_store()->set_stock_reduced( $order->get_id(), true );
+        // Also set it on the object, so a later save of this same object
+        // can't write the old "not reduced" value back.
+        if ( method_exists( $order, 'set_order_stock_reduced' ) ) {
+            $order->set_order_stock_reduced( true );
+        }
+
+        if ( $changes ) {
+            $order->add_order_note( __( 'Stock levels reduced:', 'wc-pos-pro' ) . ' ' . implode( ', ', $changes ) );
+        }
+    }
+
+    /**
+     * Runs just before WooCommerce returns stock on cancel / pending payment.
+     * Captures what it's about to return (it deletes the markers as it goes),
+     * and for POS orders made before v1.9.5, which have no markers, adds them
+     * from the POS inventory log so the stock taken at the till comes back.
+     *
+     * @param int            $order_id
+     * @param \WC_Order|null $order
+     */
+    public static function before_wc_restore( $order_id, $order = null ) {
+        $order = $order ?: wc_get_order( $order_id );
+        if ( ! self::is_pos_order( $order ) || ! $order->get_data_store()->get_stock_reduced( $order->get_id() ) ) {
+            return;
+        }
+
+        $has_markers = false;
+        foreach ( $order->get_items() as $item ) {
+            if ( '' !== (string) $item->get_meta( '_reduced_stock' ) ) {
+                $has_markers = true;
+                break;
+            }
+        }
+        if ( ! $has_markers && 'yes' !== $order->get_meta( self::MARKERS_META ) ) {
+            self::add_markers_from_log( $order );
+        }
+
+        $pending = array();
+        foreach ( $order->get_items() as $item_id => $item ) {
+            $qty = (int) $item->get_meta( '_reduced_stock' );
+            if ( $qty > 0 ) {
+                $pending[ $item_id ] = $qty;
+            }
+        }
+        self::$pending_restore[ $order->get_id() ] = $pending;
+    }
+
+    /**
+     * Adds _reduced_stock to an older POS order's items from the inventory
+     * log rows written when it was sold, capped at each item's quantity.
+     *
+     * @param \WC_Order $order
+     */
+    private static function add_markers_from_log( $order ) {
+        global $wpdb;
+
+        $refs = array_filter( array( (string) $order->get_meta( '_wc_pos_order_id' ), 'ORD-' . $order->get_id() ) );
+        $placeholders = implode( ',', array_fill( 0, count( $refs ), '%s' ) );
+        $rows = $wpdb->get_results( $wpdb->prepare(
+            "SELECT product_id, variation_id, quantity_change, reason FROM {$wpdb->prefix}wc_pos_inventory_logs
+             WHERE action = 'sale' AND reference_id IN ({$placeholders})",
+            ...array_values( $refs )
+        ), ARRAY_A );
+
+        $items = array();
+        foreach ( $order->get_items() as $item_id => $item ) {
+            $product = $item->get_product();
+            $items[ $item_id ] = array(
+                'product_id'    => (int) $item->get_product_id(),
+                'variation_id'  => (int) $item->get_variation_id(),
+                'quantity'      => (int) $item->get_quantity(),
+                'manages_stock' => $product && $product->managing_stock(),
+            );
+        }
+
+        $markers = self::markers_from_log( $items, (array) $rows );
+        if ( ! $markers ) {
+            return;
+        }
+
+        $names = array();
+        foreach ( $markers as $item_id => $qty ) {
+            $item = $order->get_item( $item_id );
+            $item->update_meta_data( '_reduced_stock', $qty );
+            $item->save();
+            $names[] = $item->get_name() . ' &times;' . $qty;
+        }
+        $order->add_order_note(
+            __( 'POS: this order was sold before stock markers were recorded. Stock taken at the till was read from the POS inventory log so it can be returned:', 'wc-pos-pro' )
+            . ' ' . implode( ', ', $names )
+        );
+    }
+
+    /**
+     * Works out _reduced_stock per item from inventory log rows. Pure, so it
+     * can be unit-tested.
+     *
+     * @param array $items Item ID => product_id, variation_id, quantity, manages_stock.
+     * @param array $rows  Log rows: product_id, variation_id, quantity_change, reason.
+     * @return array Item ID => quantity deducted at the till.
+     */
+    public static function markers_from_log( array $items, array $rows ) {
+        $logged = array();
+        foreach ( $rows as $row ) {
+            if ( false !== strpos( (string) ( $row['reason'] ?? '' ), 'stock not tracked' ) ) {
+                continue;
+            }
+            $key            = (int) $row['product_id'] . ':' . (int) $row['variation_id'];
+            $logged[ $key ] = ( $logged[ $key ] ?? 0 ) - (int) $row['quantity_change'];
+        }
+
+        $markers = array();
+        foreach ( $items as $item_id => $item ) {
+            if ( empty( $item['manages_stock'] ) ) {
+                continue;
+            }
+            $key = (int) $item['product_id'] . ':' . (int) $item['variation_id'];
+            $qty = min( (int) $item['quantity'], max( 0, $logged[ $key ] ?? 0 ) );
+            if ( $qty > 0 ) {
+                $markers[ $item_id ] = $qty;
+                $logged[ $key ]     -= $qty; // Two lines of the same product share the logged total.
+            }
+        }
+        return $markers;
+    }
+
+    /**
+     * After WooCommerce has returned stock: put back the branch allocation
+     * and log what came back.
+     *
+     * @param \WC_Order $order
+     */
+    public static function after_wc_restore( $order ) {
+        if ( ! self::is_pos_order( $order ) ) {
+            return;
+        }
+        $returned = self::$pending_restore[ $order->get_id() ] ?? array();
+        unset( self::$pending_restore[ $order->get_id() ] );
+
+        foreach ( $order->get_items() as $item_id => $item ) {
+            $branch_qty = (int) $item->get_meta( self::BRANCH_REDUCED_META );
+            if ( $branch_qty > 0 ) {
+                self::change_branch_stock( $order, $item, $branch_qty );
+                $item->delete_meta_data( self::BRANCH_REDUCED_META );
+                $item->save();
+            }
+            if ( ! empty( $returned[ $item_id ] ) ) {
+                self::log_order_movement( $order, $item, (int) $returned[ $item_id ], 'restock', __( 'Order cancelled / set to pending payment', 'wc-pos-pro' ) );
+            }
+        }
+    }
+
+    /**
+     * After WooCommerce has deducted stock again for a reopened POS order:
+     * take the branch allocation again and log it.
+     *
+     * @param \WC_Order $order
+     */
+    public static function after_wc_reduce( $order ) {
+        if ( ! self::is_pos_order( $order ) ) {
+            return;
+        }
+        // Older POS orders never had their branch stock returned, so only
+        // orders with markers have their branch allocation taken again.
+        $with_branch = 'yes' === $order->get_meta( self::MARKERS_META );
+
+        foreach ( $order->get_items() as $item ) {
+            $qty = (int) $item->get_meta( '_reduced_stock' );
+            if ( $qty <= 0 ) {
+                continue;
+            }
+            if ( $with_branch && ! $item->get_meta( self::BRANCH_REDUCED_META ) ) {
+                $taken = self::change_branch_stock( $order, $item, -$qty );
+                if ( $taken > 0 ) {
+                    $item->update_meta_data( self::BRANCH_REDUCED_META, $taken );
+                    $item->save();
+                }
+            }
+            self::log_order_movement( $order, $item, -$qty, 'sale', __( 'Order reopened', 'wc-pos-pro' ) );
+        }
+    }
+
+    /**
+     * Adds (positive) or takes (negative) branch stock for an order item,
+     * if the order's branch has an allocation for that product.
+     *
+     * @return int Quantity actually moved (always positive), 0 if no allocation.
+     */
+    private static function change_branch_stock( $order, $item, $change ) {
+        global $wpdb;
+        $branch_id = (string) $order->get_meta( '_wc_pos_branch_id' );
+        if ( '' === $branch_id ) {
+            return 0;
+        }
+        $table = $wpdb->prefix . 'wc_pos_branch_stock';
+        $row   = $wpdb->get_row( $wpdb->prepare(
+            "SELECT id, stock_quantity FROM {$table} WHERE branch_id = %s AND product_id = %d AND variation_id = %d",
+            $branch_id, (int) $item->get_product_id(), (int) $item->get_variation_id()
+        ) );
+        if ( ! $row ) {
+            return 0;
+        }
+        $moved = $change > 0 ? $change : min( -$change, max( 0, (int) $row->stock_quantity ) );
+        if ( $moved <= 0 ) {
+            return 0;
+        }
+        $wpdb->query( $wpdb->prepare(
+            "UPDATE {$table} SET stock_quantity = stock_quantity + %d WHERE id = %d",
+            $change > 0 ? $moved : -$moved,
+            $row->id
+        ) );
+        return $moved;
+    }
+
+    /** Writes an inventory log row for a stock change WooCommerce made on a POS order. */
+    private static function log_order_movement( $order, $item, $change, $action, $reason ) {
+        global $wpdb;
+        $product   = $item->get_product();
+        $holder    = $product && $product->managing_stock() ? wc_get_product( $product->get_stock_managed_by_id() ) : null;
+        $new_stock = $holder ? (int) $holder->get_stock_quantity() : 0;
+        $user      = wp_get_current_user();
+
+        $wpdb->insert(
+            $wpdb->prefix . 'wc_pos_inventory_logs',
+            array(
+                'id'              => 'INV-' . wp_generate_uuid4(),
+                'branch_id'       => (string) $order->get_meta( '_wc_pos_branch_id' ),
+                'product_id'      => (int) $item->get_product_id(),
+                'variation_id'    => (int) $item->get_variation_id(),
+                'product_name'    => $item->get_name(),
+                'sku'             => $product ? $product->get_sku() : '',
+                'action'          => $action,
+                'quantity_change' => $change,
+                'previous_stock'  => $new_stock - $change,
+                'new_stock'       => $new_stock,
+                'reference_id'    => (string) $order->get_meta( '_wc_pos_order_id' ) ?: 'ORD-' . $order->get_id(),
+                'user_id'         => (int) $user->ID,
+                'user_name'       => $user->ID ? ( $user->display_name ?: $user->user_login ) : 'system',
+                'register_id'     => (string) $order->get_meta( '_wc_pos_register_id' ),
+                'reason'          => $reason,
+                'created_at'      => current_time( 'mysql', true ),
+            )
+        );
     }
 
     /**
@@ -73,10 +372,12 @@ class Inventory {
      * @param array $lines List of [ 'product_id' => int, 'quantity' => int ],
      *                     where product_id is the product or variation sold.
      *                     Other params as reduce_stock_atomic().
+     * @param array|null $details Filled with per-line new_stock, previous_stock,
+     *                          stock_id and branch_qty (by input line index).
      * @return array|\WP_Error New stock level per input line index, or an
      *                         error — in which case nothing was deducted.
      */
-    public static function reduce_stock_batch( array $lines, $order_id, $user_id, $user_name, $register_id, $reason = 'POS Sale', $branch_id = null ) {
+    public static function reduce_stock_batch( array $lines, $order_id, $user_id, $user_name, $register_id, $reason = 'POS Sale', $branch_id = null, &$details = null ) {
         global $wpdb;
 
         if ( empty( $lines ) ) {
@@ -103,6 +404,7 @@ class Inventory {
 
         $new_stock_levels = array();
         $touched_ids      = array();
+        $line_details     = array();
 
         $wpdb->query( 'START TRANSACTION' );
 
@@ -120,6 +422,7 @@ class Inventory {
                 }
 
                 $new_stock_levels[ $index ] = $result['new_stock'];
+                $line_details[ $index ]     = $result;
                 if ( $result['stock_id'] ) {
                     $touched_ids[] = $result['stock_id'];
                 }
@@ -134,6 +437,7 @@ class Inventory {
         self::sync_woocommerce_stock_state( array_unique( $touched_ids ) );
 
         ksort( $new_stock_levels );
+        $details = $line_details;
         return $new_stock_levels;
     }
 
@@ -182,7 +486,8 @@ class Inventory {
      * Checks and deducts one line. Must be called inside an open transaction;
      * never commits or rolls back itself — reduce_stock_batch() does that.
      *
-     * @return array|\WP_Error [ 'new_stock' => int|null, 'stock_id' => int ]
+     * @return array|\WP_Error [ 'new_stock' => int|null, 'previous_stock' => int,
+     *                         'stock_id' => int, 'branch_qty' => int ]
      *                         (stock_id 0 / new_stock null when the product
      *                         doesn't track stock), or an error.
      */
@@ -288,8 +593,10 @@ class Inventory {
         }
 
         // Deduct the branch-specific allocation too, if one exists.
+        $branch_qty = 0;
         if ( $branch_stock_row ) {
             $new_branch_stock = max( 0, (int) $branch_stock_row->stock_quantity - $quantity );
+            $branch_qty       = (int) $branch_stock_row->stock_quantity - $new_branch_stock;
             $branch_updated   = $wpdb->update(
                 $branch_stock_table,
                 array( 'stock_quantity' => $new_branch_stock ),
@@ -328,8 +635,10 @@ class Inventory {
         );
 
         return array(
-            'new_stock' => $tracks_stock ? $new_stock : null,
-            'stock_id'  => $stock_id,
+            'new_stock'      => $tracks_stock ? $new_stock : null,
+            'previous_stock' => $current_stock,
+            'stock_id'       => $stock_id,
+            'branch_qty'     => $branch_qty,
         );
     }
 }

@@ -18,6 +18,21 @@ class SalesEngine {
         // Surface the POS terminal reference on the admin order
         // screen so office staff can see it without digging through order meta.
         add_action( 'woocommerce_admin_order_data_after_billing_address', array( __CLASS__, 'render_terminal_reference_admin' ) );
+
+        // Keep the POS's internal line-item fields out of the order preview
+        // and the order edit screen (they're for reports and reprints only).
+        add_filter( 'woocommerce_hidden_order_itemmeta', array( __CLASS__, 'hide_internal_item_meta' ) );
+    }
+
+    /** Internal line-item meta keys that staff don't need to see. */
+    const INTERNAL_ITEM_META = array( '_wc_pos_original_subtotal', '_wc_pos_line_discount', '_wc_pos_branch_reduced' );
+
+    /**
+     * @param string[] $hidden Meta keys WooCommerce hides on admin order screens.
+     * @return string[]
+     */
+    public static function hide_internal_item_meta( $hidden ) {
+        return array_values( array_unique( array_merge( (array) $hidden, self::INTERNAL_ITEM_META ) ) );
     }
 
     /**
@@ -416,7 +431,7 @@ class SalesEngine {
                 $line_item->save();
             }
 
-            $stock_lines[] = array( 'product_id' => $target_id, 'quantity' => $quantity );
+            $stock_lines[] = array( 'product_id' => $target_id, 'quantity' => $quantity, 'item' => $line_item );
         }
 
         // Stock for ALL lines is now deducted in one transaction.
@@ -430,7 +445,8 @@ class SalesEngine {
             $cashier_name,
             $register_id,
             'POS Sale',
-            $branch_id
+            $branch_id,
+            $stock_details
         );
 
         if ( is_wp_error( $stock_result ) ) {
@@ -442,12 +458,17 @@ class SalesEngine {
             return new \WP_Error( 'stock_deduction_failed', $stock_result->get_error_message() );
         }
 
-        // Stock was already reduced above. Mark it so WooCommerce's own
-        // reduction on pending -> processing doesn't reduce it a second time.
-        $order->get_data_store()->set_stock_reduced( $order->get_id(), true );
+        // Record what was deducted the way WooCommerce does, so its own stock
+        // handling stays in step: it skips its reduction on pending ->
+        // processing, returns exactly these quantities on cancel / pending
+        // payment, and deducts them once more if the order is reopened.
+        Inventory::mark_order_stock_reduced( $order, $stock_lines, (array) $stock_details );
 
         // --- Attach POS metadata ---
         $order->update_meta_data( '_wc_pos_order_id',       sanitize_text_field( $payload['id'] ?? '' ) );
+        // The real checkout time, kept so the created date can be protected
+        // and checked later (see OrderDates).
+        $order->update_meta_data( OrderDates::CHECKOUT_TIME_META, $order->get_date_created() ? $order->get_date_created()->getTimestamp() : time() );
         $payments = self::sanitize_payments( $payload['payments'] ?? array() );
 
         $order->update_meta_data( '_wc_pos_register_id',    $register_id );

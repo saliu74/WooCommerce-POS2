@@ -2,7 +2,7 @@
 
 A multi-branch, multi-register point-of-sale system built directly on top of WooCommerce. Cashiers ring up in-person sales from a dedicated terminal screen, while every product, stock level, customer, and order stays in perfect sync with your existing WooCommerce store — no separate POS catalog to maintain.
 
-**Current version:** 1.9.4
+**Current version:** 1.9.5
 
 ---
 
@@ -71,10 +71,12 @@ wc-pos-pro/
 │   ├── Admin/
 │   │   ├── AdminMenu.php              # All wp-admin screens (Branches, Registers, Branch Stock,
 │   │   │                              #   Reports, Tax, Receipt Builder, Settings)
+│   │   ├── OrderDateRepair.php        # POS → Order Dates: find and correct shifted created dates
 │   │   └── Permissions.php            # Registers the pos_cashier role + custom capabilities
 │   ├── Database/
 │   │   └── Tables.php                 # dbDelta schema for all custom tables
 │   ├── Orders/
+│   │   ├── OrderDates.php             # Keeps a POS order's created date at its checkout time
 │   │   └── SalesEngine.php            # Order creation: stock pre-checks, discount/coupon
 │   │                                  #   authorization, atomic deduction, order meta
 │   └── POS/
@@ -148,7 +150,8 @@ Orders themselves remain standard WooCommerce orders (`wp_posts` + related table
 
 ## Notable behavior
 
-- **Stock is deducted exactly once per sale.** WooCommerce's own core stock-reduction hook fires automatically on the order's pending→processing transition; this plugin explicitly marks stock as already-reduced (via WooCommerce's own tracking) before that transition happens, so core doesn't reduce it a second time.
+- **Stock is deducted exactly once per sale, and WooCommerce knows about it.** The POS deducts stock itself (row-locked, all-or-nothing, global + branch), then records it the way WooCommerce does: `_reduced_stock` on each item, the order's "stock reduced" flag and a "Stock levels reduced" note. So WooCommerce skips its own reduction on pending→processing, returns exactly that stock on Cancelled / Pending payment, and deducts it once more if the order is reopened. Branch stock and the POS inventory log follow those changes. POS orders from before 1.9.5 have no item markers: when one is cancelled, the markers are first rebuilt from the POS inventory log so its stock comes back.
+- **A POS order's created date stays at its checkout time.** The checkout time is stored at sale (`_wc_pos_checkout_time`). Any later change to the created date is reverted, noted on the order and logged with who/what made it (WooCommerce → Status → Logs, `wc-pos-pro-order-dates`). Turn off the revert with the `wc_pos_lock_order_created_date` filter. **POS → Order Dates** finds older orders whose created date has drifted from the paid date and corrects the ones you select.
 - **Placeholder customer emails never receive mail.** Walk-in customers with no real email get an auto-generated `@pos.local` placeholder address so the system has something to store. A `pre_wp_mail` filter blocks any outgoing email to that address at the WordPress mail layer — this covers every plugin's emails, not just WooCommerce's own order emails, since other plugins (e.g. account/email-verification plugins) can independently notice the new user account this creates and try to email it.
 - **Search matches product title or SKU only, as an exact phrase** — not a full-text search across descriptions, and not an OR-match across individual words in a multi-word query.
 - **Every database write in the shift and admin-form flows is verified after the fact**, not just checked for a hard SQL error — `$wpdb->update()` returns rows-affected, not a boolean, so a query that runs without error but changes nothing is explicitly caught rather than treated as success.

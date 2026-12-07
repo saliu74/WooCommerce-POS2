@@ -9,6 +9,8 @@ require __DIR__ . '/bootstrap.php';
 use WCPOS\API\REST_Server;
 use WCPOS\Orders\SalesEngine;
 use WCPOS\POS\Inventory;
+use WCPOS\Orders\OrderDates;
+use WCPOS\Admin\OrderDateRepair;
 
 $plugin = wc_pos_pro();
 
@@ -113,20 +115,89 @@ echo "\nStock adjustment filter\n";
 /** Stand-ins for an order line item and its order. */
 class Test_Order {
     private $via;
-    public function __construct( $via ) { $this->via = $via; }
+    private $meta;
+    private $paid;
+    public function __construct( $via, $meta = array(), $paid = null ) { $this->via = $via; $this->meta = $meta; $this->paid = $paid; }
     public function get_created_via() { return $this->via; }
+    public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
+    public function get_date_paid( $context = 'view' ) { return $this->paid ? new DateTime( '@' . $this->paid ) : null; }
 }
 class Test_Item {
     private $order;
-    public function __construct( $order ) { $this->order = $order; }
+    private $meta;
+    public function __construct( $order, $meta = array() ) { $this->order = $order; $this->meta = $meta; }
     public function get_order() { return $this->order; }
+    public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
 }
 
-wcpos_test( 'only POS orders skip WooCommerce stock adjustment', function () {
-    assert_same( true, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( new Test_Order( 'wc_pos_pro' ) ) ) );
-    assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( new Test_Order( 'checkout' ) ) ) );
+wcpos_test( 'WooCommerce adjusts stock on line-item edits except for unmarked POS items', function () {
+    $legacy = new Test_Order( 'wc_pos_pro' );
+    $marked = new Test_Order( 'wc_pos_pro', array( '_wc_pos_stock_markers' => 'yes' ) );
+    assert_same( true, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( $legacy ) ), 'old POS item, no marker' );
+    assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( $legacy, array( '_reduced_stock' => 2 ) ) ), 'old POS item WooCommerce has since marked' );
+    assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( $marked ) ), 'new POS order (item added in admin)' );
+    assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( new Test_Order( 'checkout' ) ) ), 'online order' );
     assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( null ) ) );
     assert_same( true, Inventory::prevent_adjust_for_pos_orders( true, new Test_Item( new Test_Order( 'checkout' ) ) ), 'keeps an earlier true' );
+} );
+
+echo "\nStock markers for older POS orders\n";
+
+wcpos_test( 'markers come from the inventory log, capped at the item quantity', function () {
+    $items = array(
+        11 => array( 'product_id' => 5, 'variation_id' => 0, 'quantity' => 2, 'manages_stock' => true ),
+        12 => array( 'product_id' => 7, 'variation_id' => 9, 'quantity' => 1, 'manages_stock' => true ),
+        13 => array( 'product_id' => 8, 'variation_id' => 0, 'quantity' => 4, 'manages_stock' => false ),
+        14 => array( 'product_id' => 6, 'variation_id' => 0, 'quantity' => 3, 'manages_stock' => true ),
+    );
+    $rows = array(
+        array( 'product_id' => 5, 'variation_id' => 0, 'quantity_change' => -5, 'reason' => 'POS Sale' ),
+        array( 'product_id' => 7, 'variation_id' => 9, 'quantity_change' => -1, 'reason' => 'POS Sale' ),
+        array( 'product_id' => 8, 'variation_id' => 0, 'quantity_change' => -4, 'reason' => 'POS Sale' ),
+        array( 'product_id' => 6, 'variation_id' => 0, 'quantity_change' => -3, 'reason' => 'POS Sale (stock not tracked)' ),
+    );
+    assert_same( array( 11 => 2, 12 => 1 ), Inventory::markers_from_log( $items, $rows ) );
+} );
+
+wcpos_test( 'two lines of the same product share the logged quantity', function () {
+    $items = array(
+        1 => array( 'product_id' => 5, 'variation_id' => 0, 'quantity' => 2, 'manages_stock' => true ),
+        2 => array( 'product_id' => 5, 'variation_id' => 0, 'quantity' => 2, 'manages_stock' => true ),
+    );
+    $rows = array(
+        array( 'product_id' => 5, 'variation_id' => 0, 'quantity_change' => -2, 'reason' => 'POS Sale' ),
+        array( 'product_id' => 5, 'variation_id' => 0, 'quantity_change' => -1, 'reason' => 'POS Sale' ),
+    );
+    assert_same( array( 1 => 2, 2 => 1 ), Inventory::markers_from_log( $items, $rows ) );
+    assert_same( array(), Inventory::markers_from_log( $items, array() ), 'no log rows, no markers' );
+} );
+
+echo "\nOrder created dates\n";
+
+wcpos_test( 'expected created time: recorded checkout time, else paid date', function () {
+    $recorded = new Test_Order( 'wc_pos_pro', array( '_wc_pos_checkout_time' => 1796187171 ), 1796187172 );
+    assert_same( array( 'timestamp' => 1796187171, 'source' => 'checkout_time' ), OrderDates::expected_created_timestamp( $recorded ) );
+    $legacy = new Test_Order( 'wc_pos_pro', array(), 1796187172 );
+    assert_same( array( 'timestamp' => 1796187172, 'source' => 'date_paid' ), OrderDates::expected_created_timestamp( $legacy ) );
+    assert_same( 'none', OrderDates::expected_created_timestamp( new Test_Order( 'wc_pos_pro' ) )['source'] );
+} );
+
+wcpos_test( 'only real gaps need repair', function () {
+    $paid = 1796187171; // 2026-12-02 04:52:51 GMT, order 81949
+    assert_same( true, OrderDates::needs_repair( $paid - 3 * 3600, $paid ), '3 hours early' );
+    assert_same( false, OrderDates::needs_repair( $paid - 1, $paid ), 'paid a second after creation' );
+    assert_same( false, OrderDates::needs_repair( $paid, 0 ), 'no expected time' );
+    assert_same( '-74 h 0 min', OrderDateRepair::format_difference( -74 * 3600 ) );
+    assert_same( '+0 h 5 min', OrderDateRepair::format_difference( 300 ) );
+} );
+
+echo "\nHidden item fields\n";
+
+wcpos_test( 'internal POS item fields are added to WooCommerce\'s hidden list', function () {
+    $hidden = SalesEngine::hide_internal_item_meta( array( '_qty', '_reduced_stock' ) );
+    foreach ( array( '_qty', '_reduced_stock', '_wc_pos_original_subtotal', '_wc_pos_line_discount', '_wc_pos_branch_reduced' ) as $key ) {
+        assert_same( true, in_array( $key, $hidden, true ), $key );
+    }
 } );
 
 echo "\nAdmin settings forms\n";
