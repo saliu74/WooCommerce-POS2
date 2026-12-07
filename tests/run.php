@@ -200,6 +200,113 @@ wcpos_test( 'internal POS item fields are added to WooCommerce\'s hidden list', 
     }
 } );
 
+echo "\nPOS VAT after an order is edited\n";
+
+if ( ! function_exists( 'wc_get_price_decimals' ) ) {
+    function wc_get_price_decimals() { return 2; }
+}
+if ( ! function_exists( 'sanitize_title' ) ) {
+    function sanitize_title( $t ) { return strtolower( preg_replace( '/[^a-z0-9]+/i', '-', $t ) ); }
+}
+if ( ! function_exists( 'wc_price' ) ) {
+    function wc_price( $v ) { return number_format( (float) $v, 2 ); }
+}
+if ( ! class_exists( 'WC_Order_Item_Tax' ) ) {
+    class WC_Order_Item_Tax {
+        public $data = array();
+        public function __call( $name, $args ) {
+            if ( 0 === strpos( $name, 'set_' ) ) { $this->data[ substr( $name, 4 ) ] = $args[0]; return; }
+            if ( 0 === strpos( $name, 'get_' ) ) { return $this->data[ substr( $name, 4 ) ] ?? null; }
+        }
+        public function get_rate_id() { return $this->data["rate_id"] ?? 0; }
+        public function get_rate_percent() { return $this->data["rate_percent"] ?? null; }
+        public function get_label() { return $this->data["label"] ?? ""; }
+    }
+}
+
+/** Line item / fee stand-in. */
+class Tax_Test_Item {
+    public $total;
+    public $taxes = 'unset';
+    public function __construct( $total ) { $this->total = $total; }
+    public function get_total() { return $this->total; }
+    public function set_taxes( $t ) { $this->taxes = $t; }
+}
+
+/** Order stand-in with just what apply_pos_tax() and get_order_tax_config() use. */
+class Tax_Test_Order {
+    public $lines; public $fees; public $taxes; public $meta; public $total = null; public $cart_tax = null; public $notes = array(); public $shipping = 0;
+    public function __construct( $lines, $fees = array(), $meta = array(), $taxes = array() ) {
+        $this->lines = $lines; $this->fees = $fees; $this->meta = $meta; $this->taxes = $taxes;
+    }
+    public function get_id() { return 81962; }
+    public function get_meta( $k ) { return $this->meta[ $k ] ?? ''; }
+    public function update_meta_data( $k, $v ) { $this->meta[ $k ] = $v; }
+    public function get_items( $type = 'line_item' ) {
+        if ( is_array( $type ) ) { return array_merge( $this->lines, $this->fees ); }
+        return 'fee' === $type ? $this->fees : $this->lines;
+    }
+    public function get_taxes() { return $this->taxes; }
+    public function remove_order_items( $type ) { if ( 'tax' === $type ) { $this->taxes = array(); } }
+    public function add_item( $item ) { $this->taxes[] = $item; }
+    public function set_discount_tax( $v ) {}
+    public function set_shipping_tax( $v ) {}
+    public function get_shipping_total() { return $this->shipping; }
+    public function set_cart_tax( $v ) { $this->cart_tax = $v; }
+    public function set_total( $v ) { $this->total = $v; }
+    public function add_order_note( $n ) { $this->notes[] = $n; }
+}
+
+$vat = array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => false );
+
+wcpos_test( 'VAT is charged on the edited quantity and added to the total', function () use ( $vat ) {
+    // Qty edited from 1 to 2 at 2,000 each: WooCommerce has already deleted the VAT line.
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 4000 ) ) );
+    $tax   = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $vat, false );
+    assert_same( 300.0, $tax );
+    assert_same( 4300.0, $order->total );
+    assert_same( 300.0, $order->cart_tax );
+    assert_same( 1, count( $order->taxes ), 'one VAT line' );
+    assert_same( 300.0, $order->taxes[0]->get_tax_total() );
+    assert_same( false, $order->lines[0]->taxes, 'item-level taxes cleared' );
+    assert_same( array(), $order->notes, 'no note on edits' );
+} );
+
+wcpos_test( 'VAT excludes the delivery fee and follows a manual order discount', function () use ( $vat ) {
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 1000 ), new Tax_Test_Item( 1000 ) ), array( new Tax_Test_Item( 500 ), new Tax_Test_Item( -200 ) ) );
+    $order->shipping = 100;
+    $tax = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $vat, false );
+    assert_same( 135.0, $tax );                     // (2000 - 200) * 7.5%
+    assert_same( 2535.0, $order->total );           // 2000 + 500 - 200 + 100 shipping + 135
+} );
+
+wcpos_test( 'tax-inclusive prices: VAT is recorded, not added', function () {
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 2150 ) ) );
+    $tax   = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => true ), false );
+    assert_same( 150.0, $tax );
+    assert_same( 2150.0, $order->total );
+    assert_same( array(), $order->taxes );
+} );
+
+wcpos_test( 'an edited order keeps the VAT rate it was sold at', function () {
+    $sold = new Tax_Test_Order( array(), array(), array( '_wc_pos_tax_mode' => 'pos', '_wc_pos_tax_name' => 'VAT', '_wc_pos_tax_rate' => 7.5, '_wc_pos_tax_inclusive' => 0 ) );
+    assert_same( array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => false ), SalesEngine::get_order_tax_config( $sold ) );
+    $wc = new Tax_Test_Order( array(), array(), array( '_wc_pos_tax_mode' => 'woocommerce' ) );
+    assert_same( null, SalesEngine::get_order_tax_config( $wc ), 'WooCommerce tax orders are left to WooCommerce' );
+} );
+
+wcpos_test( 'an older order\'s rate is read from its POS VAT line', function () {
+    $line = new WC_Order_Item_Tax();
+    $line->set_rate_id( 0 );
+    $line->set_rate_percent( 7.5 );
+    $line->set_label( 'VAT' );
+    $order = new Tax_Test_Order( array(), array(), array( '_wc_pos_tax_amount' => 150 ), array( $line ) );
+    assert_same( array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => false ), SalesEngine::get_order_tax_config( $order ) );
+
+    $no_tax = new Tax_Test_Order( array(), array(), array( '_wc_pos_tax_amount' => 0 ) );
+    assert_same( null, SalesEngine::get_order_tax_config( $no_tax ), 'no POS tax recorded' );
+} );
+
 echo "\nAdmin settings forms\n";
 
 wcpos_test( 'each settings form posts exactly the options in its own group', function () {

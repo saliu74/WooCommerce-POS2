@@ -22,10 +22,253 @@ class SalesEngine {
         // Keep the POS's internal line-item fields out of the order preview
         // and the order edit screen (they're for reports and reprints only).
         add_filter( 'woocommerce_hidden_order_itemmeta', array( __CLASS__, 'hide_internal_item_meta' ) );
+
+        // POS VAT is one order-level line WooCommerce knows nothing about, so
+        // it deletes it whenever it rebuilds an order's taxes (saving items in
+        // wp-admin, Recalculate, the mobile app / REST API). Put it back, at
+        // the rate the sale was made at, after every recalculation. The
+        // "before" hooks note an older order's rate before WooCommerce
+        // deletes the line it's stored on.
+        add_action( 'woocommerce_before_save_order_items', array( __CLASS__, 'remember_tax_config_by_id' ), 10, 1 );
+        add_action( 'woocommerce_order_before_calculate_taxes', array( __CLASS__, 'remember_tax_config_from_args' ), 10, 2 );
+        add_action( 'woocommerce_order_before_calculate_totals', array( __CLASS__, 'remember_tax_config_from_args' ), 10, 2 );
+        add_action( 'woocommerce_order_after_calculate_totals', array( __CLASS__, 'reapply_pos_tax' ), 10, 2 );
+    }
+
+    /** True while create_pos_order() is calculating totals itself. */
+    private static $creating_order = false;
+
+    /** Tax config read from older orders before WooCommerce deleted their VAT line, by order ID. */
+    private static $remembered_tax = array();
+
+    /**
+     * Saves the tax setup a sale was made with: 'pos' with the rate, or
+     * 'woocommerce' when no POS rate was set and WooCommerce's own tax applied.
+     *
+     * @param \WC_Order  $order
+     * @param array|null $config From get_pos_tax_config().
+     */
+    private static function save_order_tax_config( $order, $config ) {
+        if ( null === $config ) {
+            $order->update_meta_data( '_wc_pos_tax_mode', 'woocommerce' );
+            return;
+        }
+        $order->update_meta_data( '_wc_pos_tax_mode', 'pos' );
+        $order->update_meta_data( '_wc_pos_tax_name', $config['name'] );
+        $order->update_meta_data( '_wc_pos_tax_rate', (float) $config['rate'] );
+        $order->update_meta_data( '_wc_pos_tax_inclusive', $config['inclusive'] ? 1 : 0 );
+    }
+
+    /**
+     * The POS tax setup for an existing order, or null when POS tax doesn't
+     * apply to it (WooCommerce's own tax was used, or it isn't a POS order).
+     *
+     * Orders from v1.9.6 on store it. For older orders it's read from their
+     * POS VAT line (rate ID 0); failing that, an order that recorded POS tax
+     * uses the current POS rate.
+     *
+     * @param \WC_Order $order
+     * @return array|null [ name, rate, inclusive ]
+     */
+    public static function get_order_tax_config( $order ) {
+        $mode = (string) $order->get_meta( '_wc_pos_tax_mode' );
+        if ( 'woocommerce' === $mode ) {
+            return null;
+        }
+        if ( 'pos' === $mode ) {
+            return array(
+                'name'      => (string) $order->get_meta( '_wc_pos_tax_name' ),
+                'rate'      => (float) $order->get_meta( '_wc_pos_tax_rate' ),
+                'inclusive' => (bool) $order->get_meta( '_wc_pos_tax_inclusive' ),
+            );
+        }
+
+        if ( isset( self::$remembered_tax[ $order->get_id() ] ) ) {
+            return self::$remembered_tax[ $order->get_id() ];
+        }
+        $from_line = self::tax_config_from_tax_lines( $order );
+        if ( $from_line ) {
+            return $from_line;
+        }
+
+        // A POS VAT line was already deleted by an earlier edit, or prices
+        // were tax-inclusive (no line). Use the current POS rate, but only for
+        // orders that recorded POS tax and carry no WooCommerce tax lines.
+        $recorded = (float) $order->get_meta( '_wc_pos_tax_amount' ) > 0 || $order->get_meta( '_wc_pos_tax_inclusive' );
+        if ( ! $recorded ) {
+            return null;
+        }
+        foreach ( $order->get_taxes() as $tax ) {
+            if ( (int) $tax->get_rate_id() > 0 ) {
+                return null;
+            }
+        }
+        $current = self::get_pos_tax_config();
+        if ( $current ) {
+            $current['inclusive'] = (bool) $order->get_meta( '_wc_pos_tax_inclusive' );
+        }
+        return $current;
+    }
+
+    /** Reads the POS VAT line (rate ID 0) an older order carries, if any. */
+    private static function tax_config_from_tax_lines( $order ) {
+        foreach ( $order->get_taxes() as $tax ) {
+            if ( 0 !== (int) $tax->get_rate_id() || ! method_exists( $tax, 'get_rate_percent' ) ) {
+                continue;
+            }
+            $rate = (float) $tax->get_rate_percent();
+            if ( $rate > 0 ) {
+                return array( 'name' => $tax->get_label(), 'rate' => $rate, 'inclusive' => false );
+            }
+        }
+        return null;
+    }
+
+    /** @param int $order_id */
+    public static function remember_tax_config_by_id( $order_id ) {
+        self::remember_tax_config( wc_get_order( $order_id ) );
+    }
+
+    /** For actions that pass ( $something, $order ). */
+    public static function remember_tax_config_from_args( $unused, $order = null ) {
+        self::remember_tax_config( $order );
+    }
+
+    private static function remember_tax_config( $order ) {
+        if ( ! $order instanceof \WC_Order || 'wc_pos_pro' !== $order->get_created_via()
+            || '' !== (string) $order->get_meta( '_wc_pos_tax_mode' ) || isset( self::$remembered_tax[ $order->get_id() ] ) ) {
+            return;
+        }
+        $config = self::tax_config_from_tax_lines( $order );
+        if ( $config ) {
+            self::$remembered_tax[ $order->get_id() ] = $config;
+        }
+    }
+
+    /**
+     * After WooCommerce recalculates a POS order, put the POS VAT back and
+     * refresh the stored tax, discount and payment check. WooCommerce saves
+     * the order straight after this action.
+     *
+     * @param bool      $and_taxes
+     * @param \WC_Order $order
+     */
+    public static function reapply_pos_tax( $and_taxes, $order ) {
+        if ( self::$creating_order || ! $order instanceof \WC_Order || ! $order->get_id()
+            || 'wc_pos_pro' !== $order->get_created_via() ) {
+            return;
+        }
+        $config = self::get_order_tax_config( $order );
+        if ( null !== $config ) {
+            // Store it, so later edits of an older order don't have to work it out again.
+            self::save_order_tax_config( $order, $config );
+            $order->update_meta_data( '_wc_pos_tax_amount', self::apply_pos_tax( $order, $config, false ) );
+        } elseif ( 'woocommerce' === $order->get_meta( '_wc_pos_tax_mode' ) ) {
+            // WooCommerce's own tax applies and was just recalculated.
+            $order->update_meta_data( '_wc_pos_tax_amount', (float) $order->get_total_tax() );
+        }
+        self::refresh_line_discounts( $order );
+        self::store_discount_total( $order );
+        self::check_payments_match_total( $order, true );
+    }
+
+    /**
+     * Updates each item's original price and discount after an edit
+     * (quantities changed, items added). For orders with a coupon, item
+     * subtotals are the already-discounted price, so the original price
+     * needs the unit price stored at sale (v1.9.6+); older coupon orders
+     * keep the figures from the sale.
+     *
+     * @param \WC_Order $order
+     */
+    private static function refresh_line_discounts( $order ) {
+        $has_coupon = (bool) $order->get_coupon_codes();
+        foreach ( $order->get_items() as $item ) {
+            $unit = (string) $item->get_meta( '_wc_pos_unit_price' );
+            if ( '' !== $unit ) {
+                $original = (float) $unit * $item->get_quantity();
+            } elseif ( ! $has_coupon ) {
+                $original = (float) $item->get_subtotal();
+            } elseif ( '' === (string) $item->get_meta( '_wc_pos_line_discount' ) ) {
+                $original = (float) $item->get_subtotal(); // Added in wp-admin: no item discount.
+            } else {
+                continue;
+            }
+            $after_item_discount = $has_coupon ? (float) $item->get_subtotal() : (float) $item->get_total();
+            $item->update_meta_data( '_wc_pos_original_subtotal', round( $original, 4 ) );
+            $item->update_meta_data( '_wc_pos_line_discount', round( max( 0, $original - $after_item_discount ), 4 ) );
+        }
+    }
+
+    /**
+     * Stores the total discount on the order (item discounts and markdowns,
+     * coupon, manual order discount) for reports. WooCommerce's own discount
+     * total can't be used alone when a coupon is applied, because item
+     * subtotals are then the already-discounted price.
+     *
+     * @param \WC_Order $order
+     */
+    private static function store_discount_total( $order ) {
+        $line_discounts = 0.0;
+        foreach ( $order->get_items() as $line_item ) {
+            $line_discounts += (float) $line_item->get_meta( '_wc_pos_line_discount' );
+        }
+        $fee_discounts = 0.0;
+        foreach ( $order->get_items( 'fee' ) as $fee_item ) {
+            if ( (float) $fee_item->get_total() < 0 ) {
+                $fee_discounts += abs( (float) $fee_item->get_total() );
+            }
+        }
+        $wc_discount = (float) $order->get_total_discount(); // = coupon share when a coupon is used, else the line discounts
+        $order->update_meta_data(
+            '_wc_pos_discount_total',
+            round( ( $order->get_coupon_codes() ? $line_discounts + $wc_discount : $wc_discount ) + $fee_discounts, 2 )
+        );
+    }
+
+    /**
+     * Flags a gap between the payments taken at the till and the order
+     * total with meta and an order note. After an edit, a note is only added
+     * when the gap changes, and the flag is cleared once they match again.
+     *
+     * @param \WC_Order $order
+     * @param bool      $after_edit
+     */
+    private static function check_payments_match_total( $order, $after_edit ) {
+        $payments = $order->get_meta( '_wc_pos_payments' );
+        if ( empty( $payments ) || ! is_array( $payments ) ) {
+            return;
+        }
+        $collected = round( array_sum( wp_list_pluck( $payments, 'amount' ) ), 2 );
+        $total     = (float) $order->get_total();
+        $gap       = round( $collected - $total, 2 );
+        $previous  = $order->get_meta( '_wc_pos_payment_mismatch' );
+
+        if ( abs( $gap ) <= 0.01 ) {
+            if ( '' !== $previous ) {
+                $order->delete_meta_data( '_wc_pos_payment_mismatch' );
+            }
+            return;
+        }
+        if ( '' !== $previous && abs( (float) $previous - $gap ) <= 0.01 ) {
+            return;
+        }
+
+        $order->update_meta_data( '_wc_pos_payment_mismatch', $gap );
+        $order->add_order_note( sprintf(
+            $after_edit
+                /* translators: 1: new order total, 2: amount collected, 3: difference */
+                ? __( 'POS: after this edit the order total (%1$s) no longer matches the payments taken at the till (%2$s). Difference to collect or refund: %3$s.', 'wc-pos-pro' )
+                /* translators: 1: order total, 2: amount collected, 3: difference */
+                : __( 'POS: the order total (%1$s) does not match the payments recorded at the terminal (%2$s). Difference: %3$s. Please check.', 'wc-pos-pro' ),
+            wc_price( $total ),
+            wc_price( $collected ),
+            wc_price( abs( $gap ) )
+        ) );
     }
 
     /** Internal line-item meta keys that staff don't need to see. */
-    const INTERNAL_ITEM_META = array( '_wc_pos_original_subtotal', '_wc_pos_line_discount', '_wc_pos_branch_reduced' );
+    const INTERNAL_ITEM_META = array( '_wc_pos_unit_price', '_wc_pos_original_subtotal', '_wc_pos_line_discount', '_wc_pos_branch_reduced' );
 
     /**
      * @param string[] $hidden Meta keys WooCommerce hides on admin order screens.
@@ -426,6 +669,7 @@ class SalesEngine {
 
             $line_item = $item_id ? $order->get_item( $item_id ) : null;
             if ( $line_item ) {
+                $line_item->update_meta_data( '_wc_pos_unit_price', round( max( $catalog_price, $unit_price ), 4 ) );
                 $line_item->update_meta_data( '_wc_pos_original_subtotal', round( $original_subtotal, 4 ) );
                 $line_item->update_meta_data( '_wc_pos_line_discount', round( $original_subtotal - $line_total, 4 ) );
                 $line_item->save();
@@ -589,49 +833,31 @@ class SalesEngine {
             }
         }
 
-        $order->calculate_totals();
-
         // The terminal charges tax using the POS tax rates (POS >
         // Tax), but the order total was computed by WooCommerce's own tax
         // settings, so the recorded order total could differ from what was
         // collected. Apply the same POS rate on the server; when no POS rate
-        // is configured, WooCommerce's calculation above stands (the terminal
-        // falls back to the WooCommerce rate in that case too).
-        $tax_amount = self::apply_pos_tax( $order );
+        // is configured, WooCommerce's calculation stands (the terminal
+        // falls back to the WooCommerce rate in that case too). The rate is
+        // saved on the order so later edits re-apply the same VAT.
+        self::$creating_order = true;
+        try {
+            $order->calculate_totals();
+            $tax_config = self::get_pos_tax_config();
+            self::save_order_tax_config( $order, $tax_config );
+            $tax_amount = null === $tax_config ? (float) $order->get_total_tax() : self::apply_pos_tax( $order, $tax_config, true );
+        } finally {
+            self::$creating_order = false;
+        }
         $order->update_meta_data( '_wc_pos_tax_amount', $tax_amount );
 
-        // Total discount given on this sale (item discounts and markdowns,
-        // coupon, manual order discount), stored once so reports don't have
-        // to reconstruct it — WooCommerce's own discount total can't be used
-        // for this when a coupon is applied (see the line-item note above).
-        $line_discounts = 0.0;
-        foreach ( $order->get_items() as $line_item ) {
-            $line_discounts += (float) $line_item->get_meta( '_wc_pos_line_discount' );
-        }
-        $fee_discounts = 0.0;
-        foreach ( $order->get_items( 'fee' ) as $fee_item ) {
-            if ( (float) $fee_item->get_total() < 0 ) {
-                $fee_discounts += abs( (float) $fee_item->get_total() );
-            }
-        }
-        $wc_discount = (float) $order->get_total_discount(); // = coupon share when a coupon is used, else the line discounts
-        $order->update_meta_data(
-            '_wc_pos_discount_total',
-            round( ( $coupon_code ? $line_discounts + $wc_discount : $wc_discount ) + $fee_discounts, 2 )
-        );
+        // Total discount given on this sale, stored once so reports don't
+        // have to reconstruct it.
+        self::store_discount_total( $order );
 
         // Flag (don't reject — the money is already collected) any gap
         // between what the terminal says it took and the recorded total.
-        $collected = array_sum( wp_list_pluck( $payments, 'amount' ) );
-        if ( ! empty( $payments ) && abs( $collected - (float) $order->get_total() ) > 0.01 ) {
-            $order->update_meta_data( '_wc_pos_payment_mismatch', round( $collected - (float) $order->get_total(), 2 ) );
-            $order->add_order_note( sprintf(
-                /* translators: 1: amount collected, 2: order total */
-                __( 'POS: payments recorded at the terminal (%1$s) do not match the order total (%2$s). Please check.', 'wc-pos-pro' ),
-                wc_price( $collected ),
-                wc_price( $order->get_total() )
-            ) );
-        }
+        self::check_payments_match_total( $order, false );
 
         // Mark completed only after stock is confirmed deducted.
         // Move to "processing" (not "completed") once stock is confirmed
@@ -719,11 +945,7 @@ class SalesEngine {
      * @return float The tax amount on the order (included in the price when
      *               prices are tax-inclusive, added on top otherwise).
      */
-    private static function apply_pos_tax( $order ) {
-        $config = self::get_pos_tax_config();
-        if ( null === $config ) {
-            return (float) $order->get_total_tax();
-        }
+    private static function apply_pos_tax( $order, array $config, $at_sale ) {
 
         // Clear any tax WooCommerce calculated, so it's never charged twice.
         $order->remove_order_items( 'tax' );
@@ -746,6 +968,10 @@ class SalesEngine {
             }
         }
 
+        // Shipping isn't charged at the till, but may be added in wp-admin.
+        // It's not taxed, like the delivery fee.
+        $shipping = (float) $order->get_shipping_total();
+
         $taxable = max( 0, $items_total + $order_discount );
         $rate    = $config['rate'] / 100;
         $tax     = $config['inclusive'] ? $taxable - ( $taxable / ( 1 + $rate ) ) : $taxable * $rate;
@@ -757,8 +983,7 @@ class SalesEngine {
         if ( $config['inclusive'] ) {
             // Tax is already inside the line prices — record it, don't add it.
             $order->set_cart_tax( 0 );
-            $order->update_meta_data( '_wc_pos_tax_inclusive', 1 );
-            if ( $tax > 0 ) {
+            if ( $tax > 0 && $at_sale ) {
                 $order->add_order_note( sprintf(
                     /* translators: 1: tax name, 2: rate, 3: amount */
                     __( 'POS: prices include %1$s (%2$s%%): %3$s', 'wc-pos-pro' ),
@@ -767,7 +992,7 @@ class SalesEngine {
                     wc_price( $tax )
                 ) );
             }
-            $order->set_total( round( $items_total + $fees_total, $decimals ) );
+            $order->set_total( round( $items_total + $fees_total + $shipping, $decimals ) );
             return $tax;
         }
 
@@ -786,7 +1011,7 @@ class SalesEngine {
         }
 
         $order->set_cart_tax( $tax );
-        $order->set_total( round( $items_total + $fees_total + $tax, $decimals ) );
+        $order->set_total( round( $items_total + $fees_total + $shipping + $tax, $decimals ) );
         return $tax;
     }
 
