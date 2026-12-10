@@ -2,7 +2,7 @@
 
 A multi-branch, multi-register point-of-sale system built directly on top of WooCommerce. Cashiers ring up in-person sales from a dedicated terminal screen, while every product, stock level, customer, and order stays in perfect sync with your existing WooCommerce store — no separate POS catalog to maintain.
 
-**Current version:** 1.9.4
+**Current version:** 1.9.5
 
 ---
 
@@ -152,6 +152,7 @@ Orders themselves remain standard WooCommerce orders (`wp_posts` + related table
 - **Placeholder customer emails never receive mail.** Walk-in customers with no real email get an auto-generated `@pos.local` placeholder address so the system has something to store. A `pre_wp_mail` filter blocks any outgoing email to that address at the WordPress mail layer — this covers every plugin's emails, not just WooCommerce's own order emails, since other plugins (e.g. account/email-verification plugins) can independently notice the new user account this creates and try to email it.
 - **Search matches product title or SKU only, as an exact phrase** — not a full-text search across descriptions, and not an OR-match across individual words in a multi-word query.
 - **Every database write in the shift and admin-form flows is verified after the fact**, not just checked for a hard SQL error — `$wpdb->update()` returns rows-affected, not a boolean, so a query that runs without error but changes nothing is explicitly caught rather than treated as success.
+- **POS tax is recorded on each order line, the way WooCommerce stores tax.** The order's tax line points at the store's matching WooCommerce rate when one exists. This keeps the VAT editable in wp-admin while an order is On Hold or Pending (WooCommerce locks Processing orders), and saving the order there keeps the VAT. Orders made with 1.9.1–1.9.4 kept only an order-level total; on an On Hold one, the **Make POS VAT editable** order action moves that VAT onto the lines.
 
 ---
 

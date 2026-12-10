@@ -18,6 +18,11 @@ class SalesEngine {
         // Surface the POS terminal reference on the admin order
         // screen so office staff can see it without digging through order meta.
         add_action( 'woocommerce_admin_order_data_after_billing_address', array( __CLASS__, 'render_terminal_reference_admin' ) );
+
+        // VAT editing on On Hold POS orders in wp-admin (see record_tax_on_lines()).
+        add_filter( 'woocommerce_order_actions', array( __CLASS__, 'add_restore_vat_action' ), 10, 2 );
+        add_action( 'woocommerce_order_action_wc_pos_restore_line_vat', array( __CLASS__, 'restore_line_vat' ) );
+        add_action( 'woocommerce_order_after_calculate_totals', array( __CLASS__, 'sync_tax_meta_after_admin_edit' ), 10, 2 );
     }
 
     /**
@@ -570,15 +575,6 @@ class SalesEngine {
 
         $order->calculate_totals();
 
-        // The terminal charges tax using the POS tax rates (POS >
-        // Tax), but the order total was computed by WooCommerce's own tax
-        // settings, so the recorded order total could differ from what was
-        // collected. Apply the same POS rate on the server; when no POS rate
-        // is configured, WooCommerce's calculation above stands (the terminal
-        // falls back to the WooCommerce rate in that case too).
-        $tax_amount = self::apply_pos_tax( $order );
-        $order->update_meta_data( '_wc_pos_tax_amount', $tax_amount );
-
         // Total discount given on this sale (item discounts and markdowns,
         // coupon, manual order discount), stored once so reports don't have
         // to reconstruct it — WooCommerce's own discount total can't be used
@@ -598,6 +594,15 @@ class SalesEngine {
             '_wc_pos_discount_total',
             round( ( $coupon_code ? $line_discounts + $wc_discount : $wc_discount ) + $fee_discounts, 2 )
         );
+
+        // The terminal charges tax using the POS tax rates (POS >
+        // Tax), but the order total was computed by WooCommerce's own tax
+        // settings, so the recorded order total could differ from what was
+        // collected. Apply the same POS rate on the server; when no POS rate
+        // is configured, WooCommerce's calculation above stands (the terminal
+        // falls back to the WooCommerce rate in that case too).
+        $tax_amount = self::apply_pos_tax( $order );
+        $order->update_meta_data( '_wc_pos_tax_amount', $tax_amount );
 
         // Flag (don't reject — the money is already collected) any gap
         // between what the terminal says it took and the recorded total.
@@ -695,6 +700,10 @@ class SalesEngine {
      * (after item and coupon discounts) minus any manual order discount;
      * the delivery fee is not taxed. Must run after calculate_totals().
      *
+     * The tax is recorded on each line item (as WooCommerce does itself),
+     * not only as an order-level total, so staff can still edit the VAT on
+     * an On Hold order in wp-admin, and saving the order there keeps it.
+     *
      * @return float The tax amount on the order (included in the price when
      *               prices are tax-inclusive, added on top otherwise).
      */
@@ -709,17 +718,18 @@ class SalesEngine {
         foreach ( $order->get_items( array( 'line_item', 'fee' ) ) as $item ) {
             $item->set_taxes( false );
         }
+        $order->set_discount_tax( 0 );
+        $order->set_shipping_tax( 0 );
+        $order->set_cart_tax( 0 );
 
         $decimals    = wc_get_price_decimals();
         $items_total = 0.0;
         foreach ( $order->get_items() as $item ) {
             $items_total += (float) $item->get_total();
         }
-        $fees_total     = 0.0;
         $order_discount = 0.0;
         foreach ( $order->get_items( 'fee' ) as $fee ) {
-            $fee_total   = (float) $fee->get_total();
-            $fees_total += $fee_total;
+            $fee_total = (float) $fee->get_total();
             if ( $fee_total < 0 ) {
                 $order_discount += $fee_total;
             }
@@ -730,12 +740,7 @@ class SalesEngine {
         $tax     = $config['inclusive'] ? $taxable - ( $taxable / ( 1 + $rate ) ) : $taxable * $rate;
         $tax     = round( max( 0, $tax ), $decimals );
 
-        $order->set_discount_tax( 0 );
-        $order->set_shipping_tax( 0 );
-
         if ( $config['inclusive'] ) {
-            // Tax is already inside the line prices — record it, don't add it.
-            $order->set_cart_tax( 0 );
             $order->update_meta_data( '_wc_pos_tax_inclusive', 1 );
             if ( $tax > 0 ) {
                 $order->add_order_note( sprintf(
@@ -746,27 +751,244 @@ class SalesEngine {
                     wc_price( $tax )
                 ) );
             }
-            $order->set_total( round( $items_total + $fees_total, $decimals ) );
-            return $tax;
         }
 
         if ( $tax > 0 ) {
-            $tax_item = new \WC_Order_Item_Tax();
-            $tax_item->set_rate_id( 0 );
-            $tax_item->set_rate_code( sanitize_title( $config['name'] ) );
-            $tax_item->set_label( $config['name'] );
-            $tax_item->set_compound( false );
-            $tax_item->set_tax_total( $tax );
-            $tax_item->set_shipping_tax_total( 0 );
-            if ( method_exists( $tax_item, 'set_rate_percent' ) ) {
-                $tax_item->set_rate_percent( $config['rate'] );
-            }
-            $order->add_item( $tax_item );
+            self::record_tax_on_lines( $order, $tax, $config );
         }
 
-        $order->set_cart_tax( $tax );
-        $order->set_total( round( $items_total + $fees_total + $tax, $decimals ) );
+        // Inclusive: the lines now hold the price without tax and the tax is
+        // added back, so the total is still exactly what the customer paid.
+        $order->set_total( self::sum_order_total( $order ) );
         return $tax;
+    }
+
+    /**
+     * Record a POS tax amount the way WooCommerce stores tax: split across
+     * the line items (each line's share of the taxable amount) plus one tax
+     * line for the order. This is what makes the tax editable per line on
+     * the wp-admin order screen while an order is On Hold or Pending.
+     * The caller must have removed any earlier tax first.
+     *
+     * When prices include tax, each line's price is reduced by its share and
+     * the tax is shown separately, as WooCommerce does for tax-inclusive
+     * prices, so the order total doesn't change.
+     *
+     * @param \WC_Order $order
+     * @param float     $tax    Total tax to record.
+     * @param array     $config From get_pos_tax_config(): name, rate, inclusive.
+     */
+    private static function record_tax_on_lines( $order, $tax, $config ) {
+        $decimals = wc_get_price_decimals();
+        $rate     = (float) $config['rate'] / 100;
+        $rate_id  = self::get_wc_tax_rate_id( $config );
+        $lines    = $order->get_items( 'line_item' );
+
+        $weights = array();
+        foreach ( $lines as $item_id => $item ) {
+            $weights[ $item_id ] = (float) $item->get_total();
+        }
+        $shares = self::split_tax_across_lines( $tax, $weights, $decimals );
+
+        $subtotal_tax_sum = 0.0;
+        $discount_total   = 0.0;
+        foreach ( $lines as $item_id => $item ) {
+            $share    = $shares[ $item_id ];
+            $subtotal = (float) $item->get_subtotal();
+            $total    = (float) $item->get_total();
+
+            if ( $config['inclusive'] ) {
+                $subtotal_tax = $rate > 0 ? round( $subtotal - ( $subtotal / ( 1 + $rate ) ), $decimals ) : 0.0;
+                $subtotal_tax = max( $share, min( $subtotal_tax, $subtotal ) );
+                $item->set_subtotal( $subtotal - $subtotal_tax );
+                $item->set_total( $total - $share );
+            } else {
+                $subtotal_tax = max( $share, round( $subtotal * $rate, $decimals ) );
+            }
+
+            $item->set_taxes( array(
+                'total'    => array( $rate_id => $share ),
+                'subtotal' => array( $rate_id => $subtotal_tax ),
+            ) );
+
+            $subtotal_tax_sum += $subtotal_tax;
+            $discount_total   += (float) $item->get_subtotal() - (float) $item->get_total();
+        }
+
+        $tax_item = new \WC_Order_Item_Tax();
+        $tax_item->set_rate_id( $rate_id );
+        $tax_item->set_rate_code( sanitize_title( $config['name'] ) );
+        $tax_item->set_label( $config['name'] );
+        $tax_item->set_compound( false );
+        $tax_item->set_tax_total( $tax );
+        $tax_item->set_shipping_tax_total( 0 );
+        if ( method_exists( $tax_item, 'set_rate_percent' ) ) {
+            $tax_item->set_rate_percent( $config['rate'] );
+        }
+        $order->add_item( $tax_item );
+
+        // Same figures WooCommerce works out when the order is saved in
+        // wp-admin, so saving it there doesn't move any total.
+        $order->set_cart_tax( $tax );
+        $order->set_discount_tax( max( 0, round( $subtotal_tax_sum - $tax, $decimals ) ) );
+        if ( $config['inclusive'] ) {
+            $order->set_discount_total( max( 0, round( $discount_total, $decimals ) ) );
+        }
+        $order->update_meta_data( '_wc_pos_tax_on_lines', 1 );
+    }
+
+    /**
+     * Split a tax amount across lines in proportion to their totals, each
+     * share rounded to the store's decimals, with the rounding difference
+     * on the largest line so the shares always add up to the tax exactly.
+     *
+     * @param float $tax
+     * @param array $weights Line totals keyed by item ID.
+     * @param int   $decimals
+     * @return array Shares keyed by the same item IDs.
+     */
+    private static function split_tax_across_lines( $tax, array $weights, $decimals ) {
+        $shares = array_fill_keys( array_keys( $weights ), 0.0 );
+        $base   = 0.0;
+        foreach ( $weights as $weight ) {
+            $base += max( 0, (float) $weight );
+        }
+        if ( $base <= 0 || $tax <= 0 ) {
+            return $shares;
+        }
+
+        $largest   = null;
+        $allocated = 0.0;
+        foreach ( $weights as $key => $weight ) {
+            $weight         = max( 0, (float) $weight );
+            $shares[ $key ] = round( $tax * $weight / $base, $decimals );
+            $allocated     += $shares[ $key ];
+            if ( null === $largest || $weight > max( 0, (float) $weights[ $largest ] ) ) {
+                $largest = $key;
+            }
+        }
+        $shares[ $largest ] = round( $shares[ $largest ] + ( $tax - $allocated ), $decimals );
+
+        return $shares;
+    }
+
+    /**
+     * The ID of the store's own WooCommerce tax rate that matches the POS
+     * rate (same percentage; the standard tax class and same name
+     * preferred), so the tax line on the order points at a real rate and
+     * keeps its name when the order is saved in wp-admin. 0 if none matches.
+     */
+    private static function get_wc_tax_rate_id( $config ) {
+        global $wpdb;
+        $table = $wpdb->prefix . 'woocommerce_tax_rates';
+        $id    = $wpdb->get_var( $wpdb->prepare(
+            "SELECT tax_rate_id FROM {$table}
+             WHERE ABS( CAST( tax_rate AS DECIMAL(10,4) ) - %f ) < 0.0001
+             ORDER BY ( tax_rate_class = '' ) DESC, ( tax_rate_name = %s ) DESC, tax_rate_order ASC, tax_rate_id ASC
+             LIMIT 1",
+            (float) $config['rate'],
+            (string) $config['name']
+        ) );
+        return $id ? (int) $id : 0;
+    }
+
+    /** Line items + fees + shipping + tax, rounded to the store's decimals. */
+    private static function sum_order_total( $order ) {
+        $total = (float) $order->get_shipping_total() + (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
+        foreach ( $order->get_items( array( 'line_item', 'fee' ) ) as $item ) {
+            $total += (float) $item->get_total();
+        }
+        return round( $total, wc_get_price_decimals() );
+    }
+
+    /**
+     * Orders made with 1.9.1–1.9.4 kept the POS tax only as an order-level
+     * total, so their VAT can't be edited in wp-admin (and saving the order
+     * there drops it). Offer an order action, on editable POS orders only,
+     * that records that same tax on the lines the way new orders are.
+     *
+     * @param array          $actions
+     * @param \WC_Order|null $order
+     */
+    public static function add_restore_vat_action( $actions, $order = null ) {
+        if ( ! $order ) {
+            global $theorder;
+            $order = $theorder;
+        }
+        if ( self::needs_line_vat_restore( $order ) ) {
+            $actions['wc_pos_restore_line_vat'] = __( 'Make POS VAT editable', 'wc-pos-pro' );
+        }
+        return $actions;
+    }
+
+    /** Whether an order is an editable POS order whose tax isn't on its lines. */
+    public static function needs_line_vat_restore( $order ) {
+        if ( ! $order instanceof \WC_Order || 'wc_pos_pro' !== $order->get_created_via() || ! $order->is_editable() ) {
+            return false;
+        }
+        if ( $order->get_meta( '_wc_pos_tax_on_lines' ) || (float) $order->get_meta( '_wc_pos_tax_amount' ) <= 0 ) {
+            return false;
+        }
+        foreach ( $order->get_items() as $item ) {
+            $taxes = $item->get_taxes();
+            if ( ! empty( $taxes['total'] ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Order action handler: see add_restore_vat_action(). */
+    public static function restore_line_vat( $order ) {
+        if ( ! self::needs_line_vat_restore( $order ) ) {
+            return;
+        }
+
+        $tax    = round( (float) $order->get_meta( '_wc_pos_tax_amount' ), wc_get_price_decimals() );
+        $config = self::get_pos_tax_config();
+        $name   = $config ? $config['name'] : '';
+        $rate   = $config ? $config['rate'] : 0;
+        foreach ( $order->get_taxes() as $tax_item ) {
+            $name = $tax_item->get_label() ?: $name;
+            if ( method_exists( $tax_item, 'get_rate_percent' ) && (float) $tax_item->get_rate_percent() > 0 ) {
+                $rate = (float) $tax_item->get_rate_percent();
+            }
+        }
+        if ( $rate <= 0 ) {
+            return;
+        }
+
+        $order->remove_order_items( 'tax' );
+        self::record_tax_on_lines( $order, $tax, array(
+            'name'      => $name ?: __( 'VAT', 'wc-pos-pro' ),
+            'rate'      => $rate,
+            'inclusive' => (bool) $order->get_meta( '_wc_pos_tax_inclusive' ),
+        ) );
+        $order->set_total( self::sum_order_total( $order ) );
+        $order->add_order_note( sprintf(
+            /* translators: %s: tax amount */
+            __( 'POS: VAT of %s moved onto the order lines so it can be edited.', 'wc-pos-pro' ),
+            wc_price( $tax )
+        ) );
+        $order->save();
+    }
+
+    /**
+     * Keep the tax figure the receipt reprint reads in step when staff edit
+     * the VAT on a POS order in wp-admin. Only for orders whose tax is on
+     * the lines (1.9.5+ or restored), and never during a sale at the terminal.
+     *
+     * @param bool      $and_taxes
+     * @param \WC_Order $order
+     */
+    public static function sync_tax_meta_after_admin_edit( $and_taxes, $order ) {
+        if ( ! is_admin() && ! wp_doing_ajax() ) {
+            return;
+        }
+        if ( ! $order instanceof \WC_Order || 'wc_pos_pro' !== $order->get_created_via() || ! $order->get_meta( '_wc_pos_tax_on_lines' ) ) {
+            return;
+        }
+        $order->update_meta_data( '_wc_pos_tax_amount', (float) $order->get_total_tax() );
     }
 
     /**

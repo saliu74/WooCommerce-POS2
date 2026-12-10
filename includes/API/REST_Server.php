@@ -826,8 +826,8 @@ class REST_Server {
 
         $total_discount = $item_discount_total + $coupon_discount_total + $fee_discount_total;
 
-        // Tax-inclusive POS orders don't carry a separate tax line, so the
-        // amount is read from the meta SalesEngine stores on every order.
+        // Read from the meta SalesEngine stores on every order (kept in step
+        // with wp-admin VAT edits); older tax-inclusive orders have no tax line.
         $tax_meta = $order->get_meta( '_wc_pos_tax_amount' );
         $tax      = '' !== $tax_meta ? (float) $tax_meta : (float) $order->get_total_tax();
 

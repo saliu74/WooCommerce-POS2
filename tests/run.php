@@ -98,6 +98,24 @@ wcpos_test( 'catalog price uses the active price, then the regular price', funct
     assert_same( 0.0, call_private_static( SalesEngine::class, 'get_catalog_unit_price', new Test_Product( '', '' ) ) );
 } );
 
+echo "\nPOS tax on order lines\n";
+
+wcpos_test( 'tax is split across lines by their totals and adds up exactly', function () {
+    $split = call_private_static( SalesEngine::class, 'split_tax_across_lines', 75.0, array( 11 => 600.0, 12 => 400.0 ), 2 );
+    assert_same( array( 11 => 45.0, 12 => 30.0 ), $split );
+
+    // Rounding difference goes on the largest line (0 decimals, e.g. NGN).
+    $split = call_private_static( SalesEngine::class, 'split_tax_across_lines', 100.0, array( 1 => 1.0, 2 => 1.0, 3 => 1.0 ), 0 );
+    assert_same( 100.0, array_sum( $split ), 'sum' );
+    assert_same( array( 1 => 34.0, 2 => 33.0, 3 => 33.0 ), $split );
+
+    // Free lines get no tax, and nothing taxable means no shares.
+    $split = call_private_static( SalesEngine::class, 'split_tax_across_lines', 50.0, array( 5 => 0.0, 6 => 500.0 ), 2 );
+    assert_same( array( 5 => 0.0, 6 => 50.0 ), $split );
+    $split = call_private_static( SalesEngine::class, 'split_tax_across_lines', 50.0, array( 5 => 0.0 ), 2 );
+    assert_same( array( 5 => 0.0 ), $split );
+} );
+
 echo "\nCustomer accounts\n";
 
 wcpos_test( 'only pure customer accounts count as customers', function () {
