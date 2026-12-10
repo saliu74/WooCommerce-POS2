@@ -9,6 +9,8 @@ require __DIR__ . '/bootstrap.php';
 use WCPOS\API\REST_Server;
 use WCPOS\Orders\SalesEngine;
 use WCPOS\POS\Inventory;
+use WCPOS\Orders\OrderDates;
+use WCPOS\Admin\OrderDateRepair;
 
 $plugin = wc_pos_pro();
 
@@ -113,20 +115,196 @@ echo "\nStock adjustment filter\n";
 /** Stand-ins for an order line item and its order. */
 class Test_Order {
     private $via;
-    public function __construct( $via ) { $this->via = $via; }
+    private $meta;
+    private $paid;
+    public function __construct( $via, $meta = array(), $paid = null ) { $this->via = $via; $this->meta = $meta; $this->paid = $paid; }
     public function get_created_via() { return $this->via; }
+    public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
+    public function get_date_paid( $context = 'view' ) { return $this->paid ? new DateTime( '@' . $this->paid ) : null; }
 }
 class Test_Item {
     private $order;
-    public function __construct( $order ) { $this->order = $order; }
+    private $meta;
+    public function __construct( $order, $meta = array() ) { $this->order = $order; $this->meta = $meta; }
     public function get_order() { return $this->order; }
+    public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
 }
 
-wcpos_test( 'only POS orders skip WooCommerce stock adjustment', function () {
-    assert_same( true, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( new Test_Order( 'wc_pos_pro' ) ) ) );
-    assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( new Test_Order( 'checkout' ) ) ) );
+wcpos_test( 'WooCommerce adjusts stock on line-item edits except for unmarked POS items', function () {
+    $legacy = new Test_Order( 'wc_pos_pro' );
+    $marked = new Test_Order( 'wc_pos_pro', array( '_wc_pos_stock_markers' => 'yes' ) );
+    assert_same( true, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( $legacy ) ), 'old POS item, no marker' );
+    assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( $legacy, array( '_reduced_stock' => 2 ) ) ), 'old POS item WooCommerce has since marked' );
+    assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( $marked ) ), 'new POS order (item added in admin)' );
+    assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( new Test_Order( 'checkout' ) ) ), 'online order' );
     assert_same( false, Inventory::prevent_adjust_for_pos_orders( false, new Test_Item( null ) ) );
     assert_same( true, Inventory::prevent_adjust_for_pos_orders( true, new Test_Item( new Test_Order( 'checkout' ) ) ), 'keeps an earlier true' );
+} );
+
+echo "\nStock markers for older POS orders\n";
+
+wcpos_test( 'markers come from the inventory log, capped at the item quantity', function () {
+    $items = array(
+        11 => array( 'product_id' => 5, 'variation_id' => 0, 'quantity' => 2, 'manages_stock' => true ),
+        12 => array( 'product_id' => 7, 'variation_id' => 9, 'quantity' => 1, 'manages_stock' => true ),
+        13 => array( 'product_id' => 8, 'variation_id' => 0, 'quantity' => 4, 'manages_stock' => false ),
+        14 => array( 'product_id' => 6, 'variation_id' => 0, 'quantity' => 3, 'manages_stock' => true ),
+    );
+    $rows = array(
+        array( 'product_id' => 5, 'variation_id' => 0, 'quantity_change' => -5, 'reason' => 'POS Sale' ),
+        array( 'product_id' => 7, 'variation_id' => 9, 'quantity_change' => -1, 'reason' => 'POS Sale' ),
+        array( 'product_id' => 8, 'variation_id' => 0, 'quantity_change' => -4, 'reason' => 'POS Sale' ),
+        array( 'product_id' => 6, 'variation_id' => 0, 'quantity_change' => -3, 'reason' => 'POS Sale (stock not tracked)' ),
+    );
+    assert_same( array( 11 => 2, 12 => 1 ), Inventory::markers_from_log( $items, $rows ) );
+} );
+
+wcpos_test( 'two lines of the same product share the logged quantity', function () {
+    $items = array(
+        1 => array( 'product_id' => 5, 'variation_id' => 0, 'quantity' => 2, 'manages_stock' => true ),
+        2 => array( 'product_id' => 5, 'variation_id' => 0, 'quantity' => 2, 'manages_stock' => true ),
+    );
+    $rows = array(
+        array( 'product_id' => 5, 'variation_id' => 0, 'quantity_change' => -2, 'reason' => 'POS Sale' ),
+        array( 'product_id' => 5, 'variation_id' => 0, 'quantity_change' => -1, 'reason' => 'POS Sale' ),
+    );
+    assert_same( array( 1 => 2, 2 => 1 ), Inventory::markers_from_log( $items, $rows ) );
+    assert_same( array(), Inventory::markers_from_log( $items, array() ), 'no log rows, no markers' );
+} );
+
+echo "\nOrder created dates\n";
+
+wcpos_test( 'expected created time: recorded checkout time, else paid date', function () {
+    $recorded = new Test_Order( 'wc_pos_pro', array( '_wc_pos_checkout_time' => 1796187171 ), 1796187172 );
+    assert_same( array( 'timestamp' => 1796187171, 'source' => 'checkout_time' ), OrderDates::expected_created_timestamp( $recorded ) );
+    $legacy = new Test_Order( 'wc_pos_pro', array(), 1796187172 );
+    assert_same( array( 'timestamp' => 1796187172, 'source' => 'date_paid' ), OrderDates::expected_created_timestamp( $legacy ) );
+    assert_same( 'none', OrderDates::expected_created_timestamp( new Test_Order( 'wc_pos_pro' ) )['source'] );
+} );
+
+wcpos_test( 'only real gaps need repair', function () {
+    $paid = 1796187171; // 2026-12-02 04:52:51 GMT, order 81949
+    assert_same( true, OrderDates::needs_repair( $paid - 3 * 3600, $paid ), '3 hours early' );
+    assert_same( false, OrderDates::needs_repair( $paid - 1, $paid ), 'paid a second after creation' );
+    assert_same( false, OrderDates::needs_repair( $paid, 0 ), 'no expected time' );
+    assert_same( '-74 h 0 min', OrderDateRepair::format_difference( -74 * 3600 ) );
+    assert_same( '+0 h 5 min', OrderDateRepair::format_difference( 300 ) );
+} );
+
+echo "\nHidden item fields\n";
+
+wcpos_test( 'internal POS item fields are added to WooCommerce\'s hidden list', function () {
+    $hidden = SalesEngine::hide_internal_item_meta( array( '_qty', '_reduced_stock' ) );
+    foreach ( array( '_qty', '_reduced_stock', '_wc_pos_original_subtotal', '_wc_pos_line_discount', '_wc_pos_branch_reduced' ) as $key ) {
+        assert_same( true, in_array( $key, $hidden, true ), $key );
+    }
+} );
+
+echo "\nPOS VAT after an order is edited\n";
+
+if ( ! function_exists( 'wc_get_price_decimals' ) ) {
+    function wc_get_price_decimals() { return 2; }
+}
+if ( ! function_exists( 'sanitize_title' ) ) {
+    function sanitize_title( $t ) { return strtolower( preg_replace( '/[^a-z0-9]+/i', '-', $t ) ); }
+}
+if ( ! function_exists( 'wc_price' ) ) {
+    function wc_price( $v ) { return number_format( (float) $v, 2 ); }
+}
+if ( ! class_exists( 'WC_Order_Item_Tax' ) ) {
+    class WC_Order_Item_Tax {
+        public $data = array();
+        public function __call( $name, $args ) {
+            if ( 0 === strpos( $name, 'set_' ) ) { $this->data[ substr( $name, 4 ) ] = $args[0]; return; }
+            if ( 0 === strpos( $name, 'get_' ) ) { return $this->data[ substr( $name, 4 ) ] ?? null; }
+        }
+        public function get_rate_id() { return $this->data["rate_id"] ?? 0; }
+        public function get_rate_percent() { return $this->data["rate_percent"] ?? null; }
+        public function get_label() { return $this->data["label"] ?? ""; }
+    }
+}
+
+/** Line item / fee stand-in. */
+class Tax_Test_Item {
+    public $total;
+    public $taxes = 'unset';
+    public function __construct( $total ) { $this->total = $total; }
+    public function get_total() { return $this->total; }
+    public function set_taxes( $t ) { $this->taxes = $t; }
+}
+
+/** Order stand-in with just what apply_pos_tax() and get_order_tax_config() use. */
+class Tax_Test_Order {
+    public $lines; public $fees; public $taxes; public $meta; public $total = null; public $cart_tax = null; public $notes = array(); public $shipping = 0;
+    public function __construct( $lines, $fees = array(), $meta = array(), $taxes = array() ) {
+        $this->lines = $lines; $this->fees = $fees; $this->meta = $meta; $this->taxes = $taxes;
+    }
+    public function get_id() { return 81962; }
+    public function get_meta( $k ) { return $this->meta[ $k ] ?? ''; }
+    public function update_meta_data( $k, $v ) { $this->meta[ $k ] = $v; }
+    public function get_items( $type = 'line_item' ) {
+        if ( is_array( $type ) ) { return array_merge( $this->lines, $this->fees ); }
+        return 'fee' === $type ? $this->fees : $this->lines;
+    }
+    public function get_taxes() { return $this->taxes; }
+    public function remove_order_items( $type ) { if ( 'tax' === $type ) { $this->taxes = array(); } }
+    public function add_item( $item ) { $this->taxes[] = $item; }
+    public function set_discount_tax( $v ) {}
+    public function set_shipping_tax( $v ) {}
+    public function get_shipping_total() { return $this->shipping; }
+    public function set_cart_tax( $v ) { $this->cart_tax = $v; }
+    public function set_total( $v ) { $this->total = $v; }
+    public function add_order_note( $n ) { $this->notes[] = $n; }
+}
+
+$vat = array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => false );
+
+wcpos_test( 'VAT is charged on the edited quantity and added to the total', function () use ( $vat ) {
+    // Qty edited from 1 to 2 at 2,000 each: WooCommerce has already deleted the VAT line.
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 4000 ) ) );
+    $tax   = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $vat, false );
+    assert_same( 300.0, $tax );
+    assert_same( 4300.0, $order->total );
+    assert_same( 300.0, $order->cart_tax );
+    assert_same( 1, count( $order->taxes ), 'one VAT line' );
+    assert_same( 300.0, $order->taxes[0]->get_tax_total() );
+    assert_same( false, $order->lines[0]->taxes, 'item-level taxes cleared' );
+    assert_same( array(), $order->notes, 'no note on edits' );
+} );
+
+wcpos_test( 'VAT excludes the delivery fee and follows a manual order discount', function () use ( $vat ) {
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 1000 ), new Tax_Test_Item( 1000 ) ), array( new Tax_Test_Item( 500 ), new Tax_Test_Item( -200 ) ) );
+    $order->shipping = 100;
+    $tax = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $vat, false );
+    assert_same( 135.0, $tax );                     // (2000 - 200) * 7.5%
+    assert_same( 2535.0, $order->total );           // 2000 + 500 - 200 + 100 shipping + 135
+} );
+
+wcpos_test( 'tax-inclusive prices: VAT is recorded, not added', function () {
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 2150 ) ) );
+    $tax   = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => true ), false );
+    assert_same( 150.0, $tax );
+    assert_same( 2150.0, $order->total );
+    assert_same( array(), $order->taxes );
+} );
+
+wcpos_test( 'an edited order keeps the VAT rate it was sold at', function () {
+    $sold = new Tax_Test_Order( array(), array(), array( '_wc_pos_tax_mode' => 'pos', '_wc_pos_tax_name' => 'VAT', '_wc_pos_tax_rate' => 7.5, '_wc_pos_tax_inclusive' => 0 ) );
+    assert_same( array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => false ), SalesEngine::get_order_tax_config( $sold ) );
+    $wc = new Tax_Test_Order( array(), array(), array( '_wc_pos_tax_mode' => 'woocommerce' ) );
+    assert_same( null, SalesEngine::get_order_tax_config( $wc ), 'WooCommerce tax orders are left to WooCommerce' );
+} );
+
+wcpos_test( 'an older order\'s rate is read from its POS VAT line', function () {
+    $line = new WC_Order_Item_Tax();
+    $line->set_rate_id( 0 );
+    $line->set_rate_percent( 7.5 );
+    $line->set_label( 'VAT' );
+    $order = new Tax_Test_Order( array(), array(), array( '_wc_pos_tax_amount' => 150 ), array( $line ) );
+    assert_same( array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => false ), SalesEngine::get_order_tax_config( $order ) );
+
+    $no_tax = new Tax_Test_Order( array(), array(), array( '_wc_pos_tax_amount' => 0 ) );
+    assert_same( null, SalesEngine::get_order_tax_config( $no_tax ), 'no POS tax recorded' );
 } );
 
 echo "\nAdmin settings forms\n";
