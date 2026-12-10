@@ -224,12 +224,25 @@ if ( ! class_exists( 'WC_Order_Item_Tax' ) ) {
     }
 }
 
+/** Stand-in for $wpdb: the matching WooCommerce tax rate ID (0 = none). */
+class Tax_Test_DB {
+    public $prefix = 'wp_';
+    public $rate_id = 0;
+    public function prepare( $query, ...$args ) { return $query; }
+    public function get_var( $query ) { return $this->rate_id; }
+}
+$GLOBALS['wpdb'] = new Tax_Test_DB();
+
 /** Line item / fee stand-in. */
 class Tax_Test_Item {
     public $total;
+    public $subtotal;
     public $taxes = 'unset';
-    public function __construct( $total ) { $this->total = $total; }
+    public function __construct( $total, $subtotal = null ) { $this->total = (float) $total; $this->subtotal = (float) ( $subtotal ?? $total ); }
     public function get_total() { return $this->total; }
+    public function get_subtotal() { return $this->subtotal; }
+    public function set_total( $v ) { $this->total = (float) $v; }
+    public function set_subtotal( $v ) { $this->subtotal = (float) $v; }
     public function set_taxes( $t ) { $this->taxes = $t; }
 }
 
@@ -249,10 +262,14 @@ class Tax_Test_Order {
     public function get_taxes() { return $this->taxes; }
     public function remove_order_items( $type ) { if ( 'tax' === $type ) { $this->taxes = array(); } }
     public function add_item( $item ) { $this->taxes[] = $item; }
-    public function set_discount_tax( $v ) {}
+    public $discount_tax = null; public $discount_total = null;
+    public function set_discount_tax( $v ) { $this->discount_tax = $v; }
+    public function set_discount_total( $v ) { $this->discount_total = $v; }
     public function set_shipping_tax( $v ) {}
+    public function get_shipping_tax() { return 0; }
     public function get_shipping_total() { return $this->shipping; }
     public function set_cart_tax( $v ) { $this->cart_tax = $v; }
+    public function get_cart_tax() { return $this->cart_tax; }
     public function set_total( $v ) { $this->total = $v; }
     public function add_order_note( $n ) { $this->notes[] = $n; }
 }
@@ -268,7 +285,8 @@ wcpos_test( 'VAT is charged on the edited quantity and added to the total', func
     assert_same( 300.0, $order->cart_tax );
     assert_same( 1, count( $order->taxes ), 'one VAT line' );
     assert_same( 300.0, $order->taxes[0]->get_tax_total() );
-    assert_same( false, $order->lines[0]->taxes, 'item-level taxes cleared' );
+    assert_same( array( 'total' => array( 0 => 300.0 ), 'subtotal' => array( 0 => 300.0 ) ), $order->lines[0]->taxes, 'VAT on the line, where wp-admin edits it' );
+    assert_same( 1, $order->meta['_wc_pos_tax_on_lines'] );
     assert_same( array(), $order->notes, 'no note on edits' );
 } );
 
@@ -278,14 +296,55 @@ wcpos_test( 'VAT excludes the delivery fee and follows a manual order discount',
     $tax = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $vat, false );
     assert_same( 135.0, $tax );                     // (2000 - 200) * 7.5%
     assert_same( 2535.0, $order->total );           // 2000 + 500 - 200 + 100 shipping + 135
+    assert_same( 67.5, $order->lines[0]->taxes['total'][0] + 0.0 );
+    assert_same( 'unset', $order->fees[0]->taxes === false ? 'unset' : 'set', 'fees carry no VAT' );
 } );
 
-wcpos_test( 'tax-inclusive prices: VAT is recorded, not added', function () {
-    $order = new Tax_Test_Order( array( new Tax_Test_Item( 2150 ) ) );
-    $tax   = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => true ), false );
+wcpos_test( 'the VAT line points at the matching WooCommerce rate when there is one', function () use ( $vat ) {
+    $GLOBALS['wpdb']->rate_id = 7;
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 4000 ) ) );
+    call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $vat, true );
+    $GLOBALS['wpdb']->rate_id = 0;
+    assert_same( 7, $order->taxes[0]->get_rate_id() );
+    assert_same( array( 7 => 300.0 ), $order->lines[0]->taxes['total'] );
+} );
+
+wcpos_test( 'tax-inclusive prices: VAT is shown separately, the total is unchanged', function () {
+    $incl  = array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => true );
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 2150 ) ), array(), array( '_wc_pos_tax_inclusive' => 1 ) );
+    $tax   = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $incl, false );
     assert_same( 150.0, $tax );
     assert_same( 2150.0, $order->total );
-    assert_same( array(), $order->taxes );
+    assert_same( 2000.0, $order->lines[0]->total, 'line now holds the price without VAT' );
+    assert_same( 1, count( $order->taxes ) );
+
+    // Recalculated again later: the line already excludes VAT, so it isn't taken out twice.
+    $tax = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $incl, false );
+    assert_same( 150.0, $tax );
+    assert_same( 2000.0, $order->lines[0]->total );
+    assert_same( 2150.0, $order->total );
+} );
+
+wcpos_test( 'tax-inclusive with a manual order discount gives the same VAT on every recalculation', function () {
+    $incl  = array( 'name' => 'VAT', 'rate' => 7.5, 'inclusive' => true );
+    $order = new Tax_Test_Order( array( new Tax_Test_Item( 2150 ), new Tax_Test_Item( 1075 ) ), array( new Tax_Test_Item( -215 ) ) );
+    $first = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $incl, false );
+    assert_same( 210.0, $first );                   // 3010 - 3010 / 1.075
+    assert_same( 3010.0, $order->total );
+    $again = call_private_static( SalesEngine::class, 'apply_pos_tax', $order, $incl, false );
+    assert_same( $first, $again );
+    assert_same( 3010.0, $order->total );
+} );
+
+wcpos_test( 'tax is split across lines by their totals and adds up exactly', function () {
+    $split = call_private_static( SalesEngine::class, 'split_tax_across_lines', 75.0, array( 11 => 600.0, 12 => 400.0 ), 2 );
+    assert_same( array( 11 => 45.0, 12 => 30.0 ), $split );
+    // Rounding difference goes on the largest line (0 decimals, e.g. NGN).
+    $split = call_private_static( SalesEngine::class, 'split_tax_across_lines', 100.0, array( 1 => 1.0, 2 => 1.0, 3 => 1.0 ), 0 );
+    assert_same( array( 1 => 34.0, 2 => 33.0, 3 => 33.0 ), $split );
+    // Free lines get no tax; nothing taxable means no shares.
+    assert_same( array( 5 => 0.0, 6 => 50.0 ), call_private_static( SalesEngine::class, 'split_tax_across_lines', 50.0, array( 5 => 0.0, 6 => 500.0 ), 2 ) );
+    assert_same( array( 5 => 0.0 ), call_private_static( SalesEngine::class, 'split_tax_across_lines', 50.0, array( 5 => 0.0 ), 2 ) );
 } );
 
 wcpos_test( 'an edited order keeps the VAT rate it was sold at', function () {
